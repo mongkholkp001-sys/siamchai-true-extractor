@@ -57,6 +57,18 @@ if (Test-Path $ActiveJobsFile) {
     Write-Host "      [OK] ปลดล็อคงานที่ค้างในระบบสำเร็จ" -ForegroundColor Gray
 }
 
+# อัปเดตรหัสผ่านใหม่ของสยามชัยใน config.json ถ้ามีไฟล์อยู่
+$ConfigFile = Join-Path $DataDir "config.json"
+if (Test-Path $ConfigFile) {
+    try {
+        $json = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $json.siamchai_username = "21015"
+        $json.siamchai_password = "8777"
+        $json | ConvertTo-Json -Depth 5 | Set-Content $ConfigFile -Encoding UTF8
+        Write-Host "      [OK] ซิงค์รหัสผ่านสยามชัยชุดใหม่เข้าสู่ระบบเรียบร้อย" -ForegroundColor Gray
+    } catch {}
+}
+
 # ขั้นตอนที่ 3: ติดตั้งแพตช์อัปเดตโค้ด
 Write-Host "[3/5] ทำการติดตั้งแพตช์อัปเดต v2026.11.25.1..." -ForegroundColor Yellow
 
