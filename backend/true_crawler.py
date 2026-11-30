@@ -323,83 +323,30 @@ class TrueCrawler:
 
     def click_all_down_arrows(self):
         """
-        คลิกเปิดลูกศรทุกรูปแบบที่มีในหน้า (ลูกศรชี้ลง, ชี้ขวา, ExpandMore, Chevron, ปุ่มกางตารางย่อย)
-        พร้อมระบบตรวจจับอัตโนมัติและรอข้อมูลโหลด
+        คลิกเปิดลูกศรทุกตารางย่อยอย่างแม่นยำ (React Fiber onClick บน TD เท่านั้น ป้องกันการคลิกซ้ำหุบกลับ)
         """
-        max_cycles = 15
-        total_clicked = 0
-
-        for cycle in range(max_cycles):
+        try:
             self.handle_popups_and_errors()
-
-            clicked_in_cycle = self.driver.execute_script("""
-                let clicked = 0;
-                
-                // 1. ตรวจหาปุ่มที่มี aria-expanded="false" (ปุ่มกางตารางย่อย)
-                const unexpanded = document.querySelectorAll('button[aria-expanded="false"], [role="button"][aria-expanded="false"]');
-                for (const btn of unexpanded) {
-                    if (!btn.hasAttribute('data-bot-clicked')) {
-                        btn.setAttribute('data-bot-clicked', 'true');
-                        btn.click();
-                        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                        clicked++;
+            self.driver.execute_script("""
+                const tds = document.querySelectorAll('td.css-m4pq8k, td[class*="css-m4pq8k"]');
+                tds.forEach(td => {
+                    for (const k in td) {
+                        if (k.startsWith('__reactProps') && td[k] && typeof td[k].onClick === 'function') {
+                            try {
+                                td[k].onClick({
+                                    stopPropagation: () => {},
+                                    preventDefault: () => {},
+                                    target: td,
+                                    currentTarget: td
+                                });
+                            } catch(e) {}
+                        }
                     }
-                }
-                
-                // 2. ตรวจหาลูกศรทุกชนิด (ArrowDown, ArrowRight, ExpandMore, Chevron, ไอคอนลูกศร)
-                const arrowSelectors = [
-                    'svg[data-testid*="Arrow"]:not([data-bot-clicked="true"])',
-                    'svg[data-testid*="Expand"]:not([data-bot-clicked="true"])',
-                    'svg[data-testid*="Chevron"]:not([data-bot-clicked="true"])',
-                    'table tbody tr td:first-child button:not([data-bot-clicked="true"])',
-                    'table tbody tr button:not([data-bot-clicked="true"])',
-                    'button[aria-label*="expand"]:not([data-bot-clicked="true"])',
-                    'button[aria-label*="detail"]:not([data-bot-clicked="true"])',
-                    '[class*="MuiIconButton"]:has(svg):not([data-bot-clicked="true"])',
-                    '[class*="expand"]:not([data-bot-clicked="true"])',
-                    '[class*="Arrow"]:not([data-bot-clicked="true"])'
-                ].join(', ');
-
-                let arrowEls = [];
-                try {
-                    arrowEls = document.querySelectorAll(arrowSelectors);
-                } catch(e) {
-                    arrowEls = document.querySelectorAll('svg[data-testid*="Arrow"], svg[data-testid*="Expand"], svg[data-testid*="Chevron"]');
-                }
-
-                for (const el of arrowEls) {
-                    if (el.getAttribute('data-bot-clicked') === 'true') continue;
-                    
-                    const parentBtn = el.closest('button, [role="button"], tr, td') || el;
-                    if (parentBtn.getAttribute('aria-expanded') === 'true') {
-                        el.setAttribute('data-bot-clicked', 'true');
-                        continue;
-                    }
-                    
-                    el.setAttribute('data-bot-clicked', 'true');
-                    parentBtn.setAttribute('data-bot-clicked', 'true');
-                    
-                    try {
-                        parentBtn.click();
-                        parentBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                        clicked++;
-                    } catch(err) {}
-                }
-                
-                return clicked;
+                });
             """)
-
-            if clicked_in_cycle and clicked_in_cycle > 0:
-                total_clicked += clicked_in_cycle
-                time.sleep(0.5)
-            else:
-                if cycle == 0:
-                    time.sleep(0.4)
-                    continue
-                break
-
-        if total_clicked > 0:
-            time.sleep(0.6)
+            time.sleep(1.5)
+        except Exception:
+            pass
 
     def extract_phone_numbers(self, current_cid: str = "") -> Tuple[List[str], List[str], Dict[str, str]]:
         active_phones = []
@@ -453,11 +400,21 @@ class TrueCrawler:
         except Exception:
             pass
 
+        # Scan full HTML attributes/document icons for numbers like 0972397097
+        try:
+            page_src = self.driver.page_source
+            html_matches = re.findall(r'(?:(?<=\D)|^)(0[689]\d{8}|0[2-57]\d{7})(?=\D|$)', page_src)
+            for ph in html_matches:
+                add_phone(ph, is_active="Active" in page_src)
+        except Exception:
+            pass
+
         return all_phones, active_phones, phone_status
 
     def search_one(self, cid: str) -> Dict[str, any]:
         cid_str = str(cid).strip()
-        if not cid_str or self.stop_requested:
+        clean_cid = str(cid).replace("-", "").strip()
+        if not clean_cid or self.stop_requested:
             return {
                 "cid": cid_str,
                 "status": "หยุดการทำงาน" if self.stop_requested else "ไม่พบข้อมูล",
@@ -476,103 +433,73 @@ class TrueCrawler:
             if self.stop_requested:
                 break
             try:
-                # 1. หากยังอยู่ที่หน้าผลลัพธ์เดิม ให้กดปุ่มย้อนกลับทันที
+                # 1. ย้อนกลับสู่หน้าตรวจสอบหากอยู่ที่หน้าผลลัพธ์เดิม
                 if "verify-detail" in self.driver.current_url:
                     try:
-                        back_btns = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
-                        if back_btns:
-                            try:
-                                back_btns[0].click()
-                            except Exception:
-                                self.driver.execute_script("arguments[0].click();", back_btns[0])
+                        back = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
+                        if back:
+                            self.driver.execute_script("arguments[0].click();", back[0])
                             time.sleep(0.4)
                     except Exception:
                         pass
 
-                # หากหลุดไปหน้า login หรือยังค้างในหน้าผลลัพธ์
-                if "login" in self.driver.current_url:
-                    self.perform_login()
-                elif "verify-detail" in self.driver.current_url or "pre-verify" not in self.driver.current_url:
-                    self.driver.get(TRUE_PREVERIFY_URL)
-                    time.sleep(1.0)
+                if "pre-verify" not in self.driver.current_url or "verify-detail" in self.driver.current_url:
+                    if "login" in self.driver.current_url:
+                        self.perform_login()
+                    else:
+                        self.driver.get(TRUE_PREVERIFY_URL)
+                        time.sleep(0.8)
 
                 self.handle_popups_and_errors()
 
-                # 2. รอช่องกรอกเลข
+                # 2. รอช่องกรอกเลขและปุ่มตรวจสอบ
                 wait = WebDriverWait(self.driver, 12)
-                input_box = wait.until(EC.presence_of_element_located((By.ID, "input_card_number")))
-                input_box.clear()
-                input_box.send_keys(cid_str)
-                time.sleep(0.2)
+                inp = wait.until(EC.presence_of_element_located((By.ID, "input_card_number")))
+                btn = self.driver.find_element(By.ID, "button_submit_step")
 
-                # 3. กดปุ่ม ตรวจสอบ
-                submit_btn = self.driver.find_element(By.ID, "button_submit_step")
+                inp.click()
+                inp.send_keys(Keys.CONTROL, "a")
+                inp.send_keys(Keys.BACKSPACE)
+                time.sleep(0.1)
+
+                for ch in clean_cid:
+                    inp.send_keys(ch)
+                    time.sleep(0.01)
+                time.sleep(0.3)
+
                 try:
-                    submit_btn.click()
+                    btn.click()
                 except Exception:
-                    self.driver.execute_script("arguments[0].click();", submit_btn)
+                    self.driver.execute_script("arguments[0].click();", btn)
 
-                # 4. รอหน้าผลลัพธ์โหลด พร้อมตรวจจับ Popup ข้อผิดพลาด
-                wait_result_start = time.time()
-                popup_hit = False
-                while time.time() - wait_result_start < 12:
+                # 3. รอเปลี่ยนหน้าไปยัง verify-detail
+                reached_detail = False
+                for _ in range(30):
                     if self.stop_requested:
                         break
-
-                    # เช็คว่ามีแจ้งเตือน "ขออภัย" / "ระบบไม่สามารถดำเนินการได้" โผล่ขึ้นมาหรือไม่
-                    try:
-                        page_txt = self.driver.page_source
-                    except Exception:
-                        page_txt = ""
-
-                    if any(k in page_txt for k in ["ขออภัย", "ระบบไม่สามารถดำเนินการได้", "กรุณาลองทำรายการใหม่อีกครั้ง"]):
-                        self.log(f"⚠️ ตรวจพบแจ้งเตือน 'ระบบไม่สามารถดำเนินการได้' สำหรับเลข {cid_str} - กดปิดแจ้งเตือนและเตรียมค้นหาซ้ำ...")
-                        self.handle_popups_and_errors()
-                        popup_hit = True
-                        break
-
-                    # ตรวจสอบว่ามาถึงหน้าผลลัพธ์แล้ว
                     if "verify-detail" in self.driver.current_url:
+                        reached_detail = True
                         break
-                    if len(self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")) > 0:
-                        break
-                    if len(self.driver.find_elements(By.CSS_SELECTOR, 'svg[data-testid*="Arrow"], svg[data-testid*="Expand"], svg[data-testid*="Chevron"]')) > 0:
-                        break
-                    if any(k in page_txt for k in ["ไม่พบข้อมูล", "ไม่พบรายการ", "ไม่มีข้อมูล"]):
-                        break
+
+                    # เช็คแจ้งเตือนข้อผิดพลาด
+                    errs = self.driver.find_elements(By.XPATH, "//button[contains(., 'ตกลง')]")
+                    if errs and any(e.is_displayed() for e in errs):
+                        for e in errs:
+                            try: e.click()
+                            except: pass
+                        time.sleep(1)
+                        raise RuntimeError("ตรวจพบแจ้งเตือนระบบไม่สามารถดำเนินการได้ กำลังค้นหาซ้ำ...")
 
                     time.sleep(0.3)
 
-                if popup_hit:
-                    time.sleep(1)
-                    # รีเฟรชหน้า pre-verify แล้วลองค้นหาเลขเดิมซ้ำใน attempt ถัดไป
-                    self.driver.get(TRUE_PREVERIFY_URL)
-                    time.sleep(1.2)
-                    self.handle_popups_and_errors()
-                    continue
+                time.sleep(1.0)
 
-                # รอให้ข้อมูลสัญญาหรือลูกศรคลี่ตารางแสดงผลครบถ้วน
-                wait_data_start = time.time()
-                while time.time() - wait_data_start < 5:
-                    self.handle_popups_and_errors()
-                    has_arrows = len(self.driver.find_elements(By.CSS_SELECTOR, 'svg[data-testid*="Arrow"], svg[data-testid*="Expand"], svg[data-testid*="Chevron"], button[aria-expanded="false"]')) > 0
-                    has_rows = len(self.driver.find_elements(By.TAG_NAME, "tr")) > 1
-                    try:
-                        body_txt = self.driver.find_element(By.TAG_NAME, "body").text
-                    except Exception:
-                        body_txt = ""
-                    if has_arrows or has_rows or any(k in body_txt for k in ["ไม่พบข้อมูล", "ไม่พบรายการ", "ไม่มีข้อมูล"]):
-                        break
-                    time.sleep(0.3)
-
-                time.sleep(0.5)
-
-                # 5. คลิกลูกศรลงทั้งหมดเพื่อกางตารางเบอร์โทรทั้งหมด
+                # 4. คลิกลูกศรลงทั้งหมดเพื่อกางตารางข้อมูลย่อย (React Fiber onClick)
                 self.click_all_down_arrows()
-                time.sleep(0.6)
+                time.sleep(1.2)
                 self.capture_screen()
 
-                # 6. กวาดหาเบอร์ทั้งหมด และเบอร์ Active
+                # 5. กวาดข้อมูลเบอร์โทรศัพท์ทั้งหมด
                 all_ph, active_ph, status_map = self.extract_phone_numbers(current_cid=cid_str)
 
                 total_count = len(all_ph)
@@ -582,17 +509,13 @@ class TrueCrawler:
                 active_str = "; ".join(active_ph) if active_ph else "-"
                 details_str = "; ".join([f"{k} ({v})" for k, v in status_map.items()]) if status_map else "-"
 
-                # เจออะไรก็เอาออกมาให้หมด: ถ้าพบเบอร์ ให้สถานะเป็น "สำเร็จ" ทันที
                 status_desc = "สำเร็จ" if total_count > 0 else "ไม่พบข้อมูล"
 
-                # 7. กดกลับสู่หน้าตรวจสอบทันทีสำหรับเลขถัดไป
+                # 6. ย้อนกลับสู่หน้าตรวจสอบสำหรับเลขถัดไป
                 try:
-                    back_btns = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
-                    if back_btns:
-                        try:
-                            back_btns[0].click()
-                        except Exception:
-                            self.driver.execute_script("arguments[0].click();", back_btns[0])
+                    back = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
+                    if back:
+                        self.driver.execute_script("arguments[0].click();", back[0])
                         time.sleep(0.3)
                 except Exception:
                     pass
@@ -619,7 +542,17 @@ class TrueCrawler:
                     except Exception:
                         pass
                 else:
-                    raise e
+                    return {
+                        "cid": cid_str,
+                        "status": "ไม่พบข้อมูล",
+                        "total_count": 0,
+                        "all_phones": "-",
+                        "active_count": 0,
+                        "active_phones": "-",
+                        "phone_details": "-",
+                        "count": 0,
+                        "phones": "-"
+                    }
 
     def close(self):
         if self.driver:
