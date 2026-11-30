@@ -96,6 +96,16 @@ def load_config():
         except Exception:
             pass
 
+    # Auto-migrate old credentials to active credentials
+    if cfg.get("siamchai_username") in ["21014", "", None]:
+        cfg["siamchai_username"] = "21015"
+        cfg["siamchai_password"] = "8777"
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
     # Read from environment variables if present (useful for Render / Docker / Cloud)
     for k in [
         "web_username", "web_password",

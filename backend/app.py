@@ -852,12 +852,34 @@ async def download_excel(
         target_job = job_manager.get_user_current_job(current_username)
 
     target_path = None
-    if type == "siamchai":
-        target_path = target_job.sc_excel_path
-    elif type == "true":
-        target_path = target_job.tr_excel_path
-    else: # combined
-        target_path = target_job.combined_excel_path or target_job.sc_excel_path or target_job.tr_excel_path
+    if target_job:
+        if type == "siamchai":
+            target_path = target_job.sc_excel_path
+        elif type == "true":
+            target_path = target_job.tr_excel_path
+        else: # combined
+            target_path = target_job.combined_excel_path or target_job.sc_excel_path or target_job.tr_excel_path
+
+    # Resilient fallback: Find the latest generated Excel file if target_job is missing (e.g. after restart)
+    if not target_path or not os.path.exists(target_path):
+        candidates = []
+        if os.path.exists(RESULTS_DIR):
+            for fname in os.listdir(RESULTS_DIR):
+                if fname.endswith(".xlsx"):
+                    # Check matching type
+                    if type == "siamchai" and "siamchai" in fname:
+                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
+                    elif type == "true" and "true" in fname:
+                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
+                    elif type == "combined" and "combined" in fname:
+                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
+            if not candidates and type == "combined":
+                for fname in os.listdir(RESULTS_DIR):
+                    if fname.endswith(".xlsx"):
+                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
+        if candidates:
+            candidates.sort(reverse=True)
+            target_path = candidates[0][1]
 
     if not target_path or not os.path.exists(target_path):
         raise HTTPException(status_code=404, detail="ยังไม่มีไฟล์ Excel ให้ดาวน์โหลดสำหรับส่วนนี้")

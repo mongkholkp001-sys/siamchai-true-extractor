@@ -68,12 +68,22 @@ def sync_code_from_cloud():
 # 1. Run sync BEFORE importing backend
 sync_code_from_cloud()
 
-# 2. Priority path: local dynamic code folder first
+# 2. Priority path: use external dynamic code folder only if newer than this executable
+EXE_VERSION = "2026.11.30.2"
 exe_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 for candidate_dir in [os.path.join(exe_dir, "code"), r"C:\Siamchai_True_Hub\code"]:
     if os.path.exists(os.path.join(candidate_dir, "backend")):
-        sys.path.insert(0, candidate_dir)
-        break
+        v_file = os.path.join(candidate_dir, "version.txt")
+        c_ver = "0"
+        if os.path.exists(v_file):
+            try:
+                with open(v_file, "r", encoding="utf-8") as f:
+                    c_ver = f.read().strip()
+            except Exception:
+                pass
+        if c_ver > EXE_VERSION:
+            sys.path.insert(0, candidate_dir)
+            break
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
