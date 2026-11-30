@@ -312,6 +312,7 @@ class SiamchaiCrawler:
                 self.js_click(btns[0])
 
     def ensure_inspection_page(self):
+        self.dismiss_popups(timeout=1.5)
         try:
             el = self.driver.find_element(By.ID, "cus_nation_id")
             if el.is_displayed():
@@ -319,31 +320,43 @@ class SiamchaiCrawler:
         except Exception:
             pass
 
+        # If on securestock or root, direct navigation to INSPECTION_URL is fast and reliable
+        if "inspection" not in self.driver.current_url:
+            try:
+                self.driver.get(INSPECTION_URL)
+                time.sleep(1.5)
+                self.dismiss_popups(timeout=1.5)
+                el = WebDriverWait(self.driver, 10).until(EC.presence_of_element_located((By.ID, "cus_nation_id")))
+                if el.is_displayed():
+                    return True
+            except Exception:
+                pass
+
         # 1. Open favorite/module icon
         for sel in ["div.icon.flaticon-favorite22", ".flaticon-favorite22", "#module-panel .icon"]:
             for el in self.driver.find_elements(By.CSS_SELECTOR, sel):
                 if el.is_displayed():
                     self.js_click(el)
-                    time.sleep(1.2)
+                    time.sleep(1.0)
                     break
 
         # 2. Click 'เงินผ่อน'
         for el in self.driver.find_elements(By.XPATH, '//*[normalize-space()="เงินผ่อน"]'):
             if el.is_displayed():
                 self.js_click(el)
-                time.sleep(1.5)
+                time.sleep(1.2)
                 break
 
         # 3. Click 'ตรวจสอบประวัติ'
         for el in self.driver.find_elements(By.XPATH, '//*[normalize-space()="ตรวจสอบประวัติ"]'):
             if el.is_displayed():
                 self.js_click(el)
-                time.sleep(2)
+                time.sleep(1.5)
                 break
 
         # 4. Wait for cus_nation_id
         try:
-            WebDriverWait(self.driver, 15).until(EC.presence_of_element_located((By.ID, "cus_nation_id")))
+            WebDriverWait(self.driver, 8).until(EC.presence_of_element_located((By.ID, "cus_nation_id")))
             return True
         except Exception:
             pass
@@ -351,7 +364,7 @@ class SiamchaiCrawler:
         # Direct navigation fallback
         try:
             self.driver.get(INSPECTION_URL)
-            WebDriverWait(self.driver, 10).until(EC.presence_of_element_located((By.ID, "cus_nation_id")))
+            WebDriverWait(self.driver, 8).until(EC.presence_of_element_located((By.ID, "cus_nation_id")))
             return True
         except Exception:
             return False

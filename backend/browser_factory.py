@@ -139,6 +139,7 @@ def create_robust_driver(
             try:
                 log(f"กำลังเปิดเบราว์เซอร์ Google Chrome ({browser_path or 'ค่าเริ่มต้น'})...")
                 options = webdriver.ChromeOptions()
+                options.page_load_strategy = "eager"
                 if browser_path:
                     options.binary_location = browser_path
                 for a in args:
@@ -200,6 +201,7 @@ def create_robust_driver(
                 try:
                     log("⚠️ กำลังสลับไปใช้ Microsoft Edge อัตโนมัติ...")
                     options = webdriver.EdgeOptions()
+                    options.page_load_strategy = "eager"
                     actual_edge_path = browser_path or default_edge
                     if actual_edge_path and os.path.exists(actual_edge_path):
                         options.binary_location = actual_edge_path
