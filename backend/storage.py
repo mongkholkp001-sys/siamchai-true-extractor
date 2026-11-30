@@ -73,8 +73,8 @@ DEFAULT_CONFIG = {
     "auth_secret_token": "siamchai_true_secret_token_2026",
     
     # Siamchai Credentials
-    "siamchai_username": "71481",
-    "siamchai_password": "71482",
+    "siamchai_username": "21015",
+    "siamchai_password": "8777",
     
     # TrueCorp Credentials
     "true_username": "71114525",

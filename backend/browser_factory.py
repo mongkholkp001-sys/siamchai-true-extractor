@@ -90,6 +90,8 @@ def _build_common_args(profile_dir: Optional[str], headless: bool) -> List[str]:
         "--disk-cache-size=10485760",
         "--media-cache-size=10485760",
         "--js-flags=--max-old-space-size=512",
+        "--disable-save-password-bubble",
+        "--password-store=basic",
         "--remote-debugging-port=0",
     ]
     if profile_dir:
@@ -141,6 +143,12 @@ def create_robust_driver(
                     options.binary_location = browser_path
                 for a in args:
                     options.add_argument(a)
+                options.add_experimental_option("prefs", {
+                    "credentials_enable_service": False,
+                    "profile.password_manager_enabled": False,
+                    "autofill.profile_enabled": False,
+                    "autofill.credit_card_enabled": False,
+                })
 
                 # Method 1.1: Local or system chromedriver
                 local_driver = (
@@ -197,6 +205,12 @@ def create_robust_driver(
                         options.binary_location = actual_edge_path
                     for a in args:
                         options.add_argument(a)
+                    options.add_experimental_option("prefs", {
+                        "credentials_enable_service": False,
+                        "profile.password_manager_enabled": False,
+                        "autofill.profile_enabled": False,
+                        "autofill.credit_card_enabled": False,
+                    })
 
                     # Method 2.1: Selenium Manager Edge
                     try:
