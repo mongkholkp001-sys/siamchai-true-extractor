@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import socket
 import asyncio
@@ -863,20 +864,28 @@ async def download_excel(
     # Resilient fallback: Find the latest generated Excel file if target_job is missing (e.g. after restart)
     if not target_path or not os.path.exists(target_path):
         candidates = []
-        if os.path.exists(RESULTS_DIR):
-            for fname in os.listdir(RESULTS_DIR):
-                if fname.endswith(".xlsx"):
-                    # Check matching type
-                    if type == "siamchai" and "siamchai" in fname:
-                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
-                    elif type == "true" and "true" in fname:
-                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
-                    elif type == "combined" and "combined" in fname:
-                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
-            if not candidates and type == "combined":
-                for fname in os.listdir(RESULTS_DIR):
+        search_dirs = [RESULTS_DIR]
+        if os.name == "nt":
+            for extra in [r"C:\Siamchai_True_Hub\results", os.path.join(os.path.dirname(sys.executable if getattr(sys, "frozen", False) else __file__), "results")]:
+                if os.path.exists(extra) and extra not in search_dirs:
+                    search_dirs.append(extra)
+
+        for r_dir in search_dirs:
+            if os.path.exists(r_dir):
+                for fname in os.listdir(r_dir):
                     if fname.endswith(".xlsx"):
-                        candidates.append((os.path.getmtime(os.path.join(RESULTS_DIR, fname)), os.path.join(RESULTS_DIR, fname)))
+                        full_p = os.path.join(r_dir, fname)
+                        if type == "siamchai" and "siamchai" in fname:
+                            candidates.append((os.path.getmtime(full_p), full_p))
+                        elif type == "true" and "true" in fname:
+                            candidates.append((os.path.getmtime(full_p), full_p))
+                        elif type == "combined" and "combined" in fname:
+                            candidates.append((os.path.getmtime(full_p), full_p))
+                if not candidates and type == "combined":
+                    for fname in os.listdir(r_dir):
+                        if fname.endswith(".xlsx"):
+                            full_p = os.path.join(r_dir, fname)
+                            candidates.append((os.path.getmtime(full_p), full_p))
         if candidates:
             candidates.sort(reverse=True)
             target_path = candidates[0][1]
