@@ -430,91 +430,136 @@
     </div>
   </div>
 
-  <!-- User Management Modal (Admin Only) -->
-  <div id="modal-users" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="glass-panel rounded-2xl max-w-5xl w-full p-6 space-y-5 border border-slate-700 shadow-2xl max-h-[90vh] flex flex-col">
+  <!-- User Management & Admin Control Center Modal (Admin Only) -->
+  <div id="modal-users" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3">
+    <div class="glass-panel rounded-2xl max-w-6xl w-full p-5 space-y-4 border border-slate-700 shadow-2xl max-h-[92vh] flex flex-col">
       <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-        <h3 class="text-base font-bold text-white flex items-center gap-2">
-          👥 จัดการบัญชีผู้ใช้งานระบบ (User Management)
-        </h3>
-        <button id="btn-close-users" class="text-slate-400 hover:text-white text-lg">&times;</button>
+        <div class="flex items-center gap-3 flex-wrap">
+          <h3 class="text-base font-bold text-white flex items-center gap-2">
+            👥 ศูนย์ควบคุมสิทธิ์และสถิติผู้ใช้งาน (Admin Control Center)
+          </h3>
+          <span id="admin-central-badge" class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-800 text-slate-400 border border-slate-700">
+            กำลังเชื่อมต่อ...
+          </span>
+        </div>
+        <button id="btn-close-users" class="text-slate-400 hover:text-white text-xl leading-none">&times;</button>
+      </div>
+
+      <!-- Summary KPI Cards -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+        <div class="p-3 rounded-xl bg-slate-900/90 border border-slate-800">
+          <div class="text-[11px] text-slate-400">👥 ยูสเซอร์ทั้งหมด</div>
+          <div id="stat-total-users" class="text-xl font-bold text-white mt-0.5">-</div>
+          <div id="stat-total-members" class="text-[10px] text-indigo-300">ลูกค้า: - คน</div>
+        </div>
+        <div class="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/30">
+          <div class="text-[11px] text-emerald-300">✅ กำลังเปิดสิทธิ์ (Active)</div>
+          <div id="stat-active-users" class="text-xl font-bold text-emerald-400 mt-0.5">-</div>
+          <div class="text-[10px] text-emerald-300/70">ใช้งานได้ตามปกติ</div>
+        </div>
+        <div class="p-3 rounded-xl bg-rose-950/30 border border-rose-500/30">
+          <div class="text-[11px] text-rose-300">🚫 ปิดสิทธิ์ / หมดอายุ</div>
+          <div id="stat-blocked-users" class="text-xl font-bold text-rose-400 mt-0.5">-</div>
+          <div id="stat-blocked-detail" class="text-[10px] text-rose-300/70">ปิดสิทธิ์: - | หมดอายุ: -</div>
+        </div>
+        <div class="p-3 rounded-xl bg-sky-950/30 border border-sky-500/30">
+          <div class="text-[11px] text-sky-300">📊 สถิติเข้าระบบ / ค้นหารวม</div>
+          <div id="stat-total-logins" class="text-xl font-bold text-sky-400 mt-0.5">- ครั้ง</div>
+          <div id="stat-total-searches" class="text-[10px] text-sky-300/80">ค้นหา: - ครั้ง (- เลข)</div>
+        </div>
       </div>
 
       <!-- Add New User Form -->
-      <div class="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
-        <span class="font-semibold text-indigo-400 block text-xs">➕ เพิ่มบัญชีผู้ใช้งานใหม่ (กำหนดวันหมดอายุ & โควต้าเครื่อง)</span>
-        <div class="grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs">
-          <div>
-            <label class="block text-slate-400 mb-1">Username *</label>
-            <input type="text" id="new-user-name" placeholder="เช่น client1" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
+      <details class="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
+        <summary class="cursor-pointer font-semibold text-indigo-400 text-xs select-none flex items-center justify-between">
+          <span>➕ เพิ่มบัญชีผู้ใช้งานใหม่ด้วยตนเอง (คลิกเพื่อเปิด/ซ่อนฟอร์ม)</span>
+          <span class="text-[10px] text-slate-400 font-normal">กำหนดวัน 7/15/30/60/90/360 วัน หรือตลอดชีพ</span>
+        </summary>
+        <div class="mt-3 space-y-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-6 gap-2 text-xs">
+            <div>
+              <label class="block text-slate-400 mb-1">Username *</label>
+              <input type="text" id="new-user-name" placeholder="เช่น client1" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">Password *</label>
+              <input type="password" id="new-user-pass" placeholder="รหัสผ่าน" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">ชื่อผู้ใช้ / ลูกค้า</label>
+              <input type="text" id="new-user-fullname" placeholder="เช่น คุณเอ" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">วันหมดอายุ</label>
+              <input type="date" id="new-user-expire" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white text-xs">
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">โควต้าสิทธิ์ (MAC/IP)</label>
+              <select id="new-user-maxdev" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white">
+                <option value="1">1 สิทธิ์</option>
+                <option value="2">2 สิทธิ์</option>
+                <option value="3" selected>3 สิทธิ์ (แนะนำ)</option>
+                <option value="5">5 สิทธิ์</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">ระดับสิทธิ์ (Role)</label>
+              <select id="new-user-role" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white">
+                <option value="member">ลูกค้า / พนักงาน</option>
+                <option value="admin">ผู้ดูแลระบบ (Admin)</option>
+              </select>
+            </div>
           </div>
-          <div>
-            <label class="block text-slate-400 mb-1">Password *</label>
-            <input type="password" id="new-user-pass" placeholder="รหัสผ่าน" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
-          </div>
-          <div>
-            <label class="block text-slate-400 mb-1">ชื่อผู้ใช้ / ลูกค้า</label>
-            <input type="text" id="new-user-fullname" placeholder="เช่น คุณเอ (เช่ารายเดือน)" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
-          </div>
-          <div>
-            <label class="block text-slate-400 mb-1">วันหมดอายุ (1 เดือน)</label>
-            <input type="date" id="new-user-expire" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white text-xs">
-          </div>
-          <div>
-            <label class="block text-slate-400 mb-1">โควต้าเครื่อง</label>
-            <select id="new-user-maxdev" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white">
-              <option value="2">2 เครื่อง (แนะนำ)</option>
-              <option value="1">1 เครื่อง</option>
-              <option value="3">3 เครื่อง</option>
-              <option value="5">5 เครื่อง</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-slate-400 mb-1">สิทธิ์ (Role)</label>
-            <select id="new-user-role" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white">
-              <option value="member">ลูกค้า / พนักงาน</option>
-              <option value="admin">ผู้ดูแลระบบ (Admin)</option>
-            </select>
+          <div class="flex justify-between items-center flex-wrap gap-2 pt-1">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="text-[10px] text-slate-400">ตั้งวันด่วน:</span>
+              <button type="button" data-new-days="7" class="btn-new-quick-days px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-sky-300 text-[11px] border border-slate-700">7 วัน</button>
+              <button type="button" data-new-days="15" class="btn-new-quick-days px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-sky-300 text-[11px] border border-slate-700">15 วัน</button>
+              <button type="button" data-new-days="30" class="btn-new-quick-days px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-sky-300 text-[11px] border border-slate-700">30 วัน</button>
+              <button type="button" data-new-days="60" class="btn-new-quick-days px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-sky-300 text-[11px] border border-slate-700">60 วัน</button>
+              <button type="button" data-new-days="90" class="btn-new-quick-days px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-sky-300 text-[11px] border border-slate-700">90 วัน</button>
+              <button type="button" data-new-days="360" class="btn-new-quick-days px-2 py-0.5 rounded bg-slate-800 hover:bg-indigo-600/40 text-sky-300 text-[11px] border border-slate-700">360 วัน</button>
+              <button type="button" data-new-days="99999" class="btn-new-quick-days px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] border border-emerald-500/30">♾️ ตลอดชีพ</button>
+            </div>
+            <button id="btn-create-user" class="px-4 py-1.5 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-all flex items-center gap-1.5">
+              <span>บันทึกเพิ่มผู้ใช้</span>
+            </button>
           </div>
         </div>
-        <div class="flex justify-between items-center pt-1">
-          <button type="button" id="btn-quick-1month" class="text-[11px] text-sky-400 hover:text-sky-300 underline">
-            ⚡ คลิกตั้งวันหมดอายุ +30 วัน (1 เดือน) ทันที
-          </button>
-          <button id="btn-create-user" class="px-4 py-1.5 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 transition-all flex items-center gap-1.5">
-            <span>บันทึกเพิ่มผู้ใช้</span>
-          </button>
-        </div>
-      </div>
+      </details>
 
       <!-- Users List Table -->
       <div class="flex-1 overflow-hidden flex flex-col space-y-2">
-        <div class="flex items-center justify-between">
-          <span class="text-xs font-semibold text-slate-300">📋 รายชื่อผู้ใช้ทั้งหมดในระบบ</span>
-          <button id="btn-refresh-users" class="text-xs text-sky-400 hover:underline">🔄 รีเฟรช</button>
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2">
+            <span class="text-xs font-semibold text-slate-300">📋 รายชื่อยูสเซอร์ทั้งหมด (ควบคุมเปิด/ปิดสิทธิ์ และสถิติการใช้งานจริง)</span>
+            <input type="text" id="admin-user-search" placeholder="🔍 ค้นหาชื่อผู้ใช้ / ลูกค้า..." class="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-white w-48 outline-none focus:border-indigo-500">
+          </div>
+          <button id="btn-refresh-users" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-sky-400 border border-slate-700">🔄 รีเฟรชข้อมูลล่าสุด</button>
         </div>
-        <div class="overflow-x-auto overflow-y-auto scrollbar-thin border border-slate-800 rounded-xl bg-slate-950/60 max-h-[300px]">
-          <table class="w-full text-left text-xs text-slate-300 whitespace-nowrap min-w-[700px]">
-            <thead class="bg-slate-900/90 text-slate-400 sticky top-0 border-b border-slate-800">
+        <div class="overflow-x-auto overflow-y-auto scrollbar-thin border border-slate-800 rounded-xl bg-slate-950/60 flex-1 max-h-[380px]">
+          <table class="w-full text-left text-xs text-slate-300 whitespace-nowrap min-w-[920px]">
+            <thead class="bg-slate-900/95 text-slate-400 sticky top-0 border-b border-slate-800 z-10">
               <tr>
-                <th class="p-2.5">ชื่อผู้ใช้ (Username)</th>
-                <th class="p-2.5">ชื่อแสดงผล</th>
-                <th class="p-2.5">ระดับสิทธิ์</th>
-                <th class="p-2.5 text-center">วันหมดอายุ</th>
-                <th class="p-2.5 text-center">เครื่องที่ผูก (Device)</th>
-                <th class="p-2.5 text-right">การจัดการ</th>
+                <th class="p-2.5">ชื่อผู้ใช้ / ลูกค้า</th>
+                <th class="p-2.5 text-center">สถานะสิทธิ์</th>
+                <th class="p-2.5 text-center">ระยะเวลา (ใช้ไป / คงเหลือ)</th>
+                <th class="p-2.5 text-center">เข้าระบบ / ค้นหา</th>
+                <th class="p-2.5 text-center">สิทธิ์เครื่อง (User + MAC/IP)</th>
+                <th class="p-2.5 text-right">เมนูควบคุม Admin</th>
               </tr>
             </thead>
             <tbody id="users-table-body" class="divide-y divide-slate-800/60">
               <tr>
-                <td colspan="6" class="p-4 text-center text-slate-500">กำลังโหลดข้อมูลผู้ใช้...</td>
+                <td colspan="6" class="p-5 text-center text-slate-500">กำลังโหลดข้อมูลผู้ใช้และสถิติ...</td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
 
-      <div class="flex items-center justify-end border-t border-slate-800 pt-3">
+      <div class="flex items-center justify-between border-t border-slate-800 pt-2.5">
+        <span class="text-[11px] text-slate-400">💡 เงื่อนไขนับสิทธิ์: ชื่อยูสเซอร์ + MAC/IP ตรงกัน = สิทธิ์ที่ 1 | ไม่ตรง 2 เงื่อนไขนี้ = นับเป็นสิทธิ์ที่ 2 ทันที</span>
         <button id="btn-done-users" class="px-4 py-2 rounded-xl text-xs font-medium text-slate-300 hover:text-white bg-slate-800">ปิดหน้าต่าง</button>
       </div>
     </div>
@@ -525,7 +570,7 @@
     <div class="glass-panel rounded-2xl max-w-lg w-full p-6 space-y-4 border border-indigo-500/40 shadow-2xl">
       <div class="flex items-center justify-between border-b border-slate-800 pb-3">
         <h3 class="text-base font-bold text-white flex items-center gap-2">
-          ✏️ แก้ไขข้อมูลผู้ใช้ & ต่อโปรโมชั่น
+          ✏️ แก้ไขข้อมูลผู้ใช้ & ต่ออายุสิทธิ์
         </h3>
         <button id="btn-close-edit-user" class="text-slate-400 hover:text-white text-lg">&times;</button>
       </div>
@@ -536,32 +581,30 @@
           <input type="text" id="edit-user-username" disabled class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-400 font-mono">
         </div>
         <div>
-          <label class="block text-slate-400 mb-1">ชื่อลูกค้า / รายละเอียดโปรโมชั่น</label>
-          <input type="text" id="edit-user-name" placeholder="เช่น คุณสมชาย (โปรโมชั่นรายเดือน)" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
+          <label class="block text-slate-400 mb-1">ชื่อลูกค้า / รายละเอียด</label>
+          <input type="text" id="edit-user-name" placeholder="เช่น คุณสมชาย" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
         </div>
         <div>
-          <label class="block text-slate-400 mb-1">วันหมดอายุ (Expire Date)</label>
+          <label class="block text-slate-400 mb-1">วันหมดอายุ (Expire Date) — เว้นว่างหรือกด "ตลอดชีพ" เพื่อไม่จำกัดวัน</label>
           <input type="date" id="edit-user-expire" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white text-xs">
-          <div class="flex gap-2 mt-1.5 flex-wrap">
-            <button type="button" id="btn-edit-add-30" class="px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">
-              ⚡ +30 วัน (ต่อ 1 เดือน)
-            </button>
-            <button type="button" id="btn-edit-add-60" class="px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">
-              ⚡ +60 วัน (2 เดือน)
-            </button>
-            <button type="button" id="btn-edit-unlimited" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] border border-slate-700">
-              ♾️ ไม่จำกัดวัน
-            </button>
+          <div class="flex gap-1.5 mt-2 flex-wrap">
+            <button type="button" data-edit-days="7" class="btn-edit-quick-days px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">⚡ +7 วัน</button>
+            <button type="button" data-edit-days="15" class="btn-edit-quick-days px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">⚡ +15 วัน</button>
+            <button type="button" data-edit-days="30" class="btn-edit-quick-days px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">⚡ +30 วัน</button>
+            <button type="button" data-edit-days="60" class="btn-edit-quick-days px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">⚡ +60 วัน</button>
+            <button type="button" data-edit-days="90" class="btn-edit-quick-days px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">⚡ +90 วัน</button>
+            <button type="button" data-edit-days="360" class="btn-edit-quick-days px-2 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-[11px] border border-indigo-500/30">⚡ +360 วัน</button>
+            <button type="button" id="btn-edit-unlimited" class="px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] border border-emerald-500/30">♾️ ตลอดชีพ</button>
           </div>
         </div>
         <div>
-          <label class="block text-slate-400 mb-1">โควต้าเครื่องที่อนุญาต (Max Devices)</label>
+          <label class="block text-slate-400 mb-1">โควต้าสิทธิ์ที่อนุญาต (Max Slots: User+MAC/IP)</label>
           <select id="edit-user-maxdev" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white">
-            <option value="1">1 เครื่อง</option>
-            <option value="2">2 เครื่อง (ค่าเริ่มต้น)</option>
-            <option value="3">3 เครื่อง</option>
-            <option value="5">5 เครื่อง</option>
-            <option value="10">10 เครื่อง</option>
+            <option value="1">1 สิทธิ์</option>
+            <option value="2">2 สิทธิ์</option>
+            <option value="3">3 สิทธิ์ (ค่าเริ่มต้น)</option>
+            <option value="5">5 สิทธิ์</option>
+            <option value="10">10 สิทธิ์</option>
           </select>
         </div>
       </div>
@@ -656,6 +699,7 @@
             📋 <span>คัดลอก</span>
           </button>
         </div>
+        <div id="lic-mac-ip-info" class="text-[10px] text-slate-400 font-mono text-center">MAC: - | IP: -</div>
 
         <!-- Automatic Email Request Form -->
         <div class="bg-slate-900/60 p-3 rounded-lg border border-slate-800/80 space-y-2.5">
@@ -743,18 +787,16 @@
         </div>
 
         <div>
-          <label class="block text-slate-300 mb-1 font-semibold">2. วันหมดอายุ (Expire Date)</label>
+          <label class="block text-slate-300 mb-1 font-semibold">2. วันหมดอายุ (Expire Date) — เลือก 7 / 15 / 30 / 60 / 90 / 360 วัน หรือตลอดชีพ</label>
           <input type="date" id="gen-lic-expire" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs">
-          <div class="flex gap-2 mt-1.5 flex-wrap">
-            <button type="button" id="btn-gen-add-30" class="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">
-              ⚡ +30 วัน (1 เดือน)
-            </button>
-            <button type="button" id="btn-gen-add-90" class="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">
-              ⚡ +90 วัน (3 เดือน)
-            </button>
-            <button type="button" id="btn-gen-add-365" class="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">
-              ⚡ +1 ปี
-            </button>
+          <div class="flex gap-1.5 mt-2 flex-wrap">
+            <button type="button" data-gen-days="7" class="btn-gen-quick-days px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">⚡ 7 วัน</button>
+            <button type="button" data-gen-days="15" class="btn-gen-quick-days px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">⚡ 15 วัน</button>
+            <button type="button" data-gen-days="30" class="btn-gen-quick-days px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">⚡ 30 วัน</button>
+            <button type="button" data-gen-days="60" class="btn-gen-quick-days px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">⚡ 60 วัน</button>
+            <button type="button" data-gen-days="90" class="btn-gen-quick-days px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">⚡ 90 วัน</button>
+            <button type="button" data-gen-days="360" class="btn-gen-quick-days px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] border border-amber-500/30">⚡ 360 วัน</button>
+            <button type="button" data-gen-days="99999" class="btn-gen-quick-days px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] border border-emerald-500/30 font-semibold">♾️ ตลอดชีพ</button>
           </div>
         </div>
 
@@ -791,6 +833,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261119_LICENSE_SYSTEM"></script>
+  <script src="/static/app.js?v=20261201_ADMIN_CONTROL_V3"></script>
 </body>
 </html>

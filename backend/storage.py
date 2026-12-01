@@ -164,7 +164,7 @@ def get_user(username: str):
             return u
     return None
 
-def add_user(username: str, password: str, role: str = "member", name: str = "", expire_date: str = "", max_devices: int = 2):
+def add_user(username: str, password: str, role: str = "member", name: str = "", expire_date: str = "", max_devices: int = 3):
     users = load_users()
     clean_u = username.strip()
     if not clean_u:
@@ -177,14 +177,51 @@ def add_user(username: str, password: str, role: str = "member", name: str = "",
         "password": password.strip(),
         "role": role if role in ["admin", "member"] else "member",
         "name": name.strip() or clean_u,
-        "expire_date": expire_date.strip() if expire_date else "", # YYYY-MM-DD
-        "max_devices": max(1, int(max_devices or 2)),
-        "devices": [], # [{device_id, ip, first_seen, last_seen}]
+        "expire_date": expire_date.strip() if expire_date else "", # YYYY-MM-DD or "" / "9999-12-31"
+        "max_devices": max(1, int(max_devices or 3)),
+        "disabled": False,
+        "login_count": 0,
+        "search_count": 0,
+        "total_ids_searched": 0,
+        "last_login_at": "",
+        "last_used_at": "",
+        "devices": [], # [{id, mac, ip, first_seen, last_seen, login_count}]
         "created_at": int(time.time())
     }
     users.append(new_user)
     save_users(users)
     return new_user
+
+def set_user_disabled(username: str, disabled: bool) -> bool:
+    users = load_users()
+    clean_u = username.strip().lower()
+    for u in users:
+        if u.get("username", "").strip().lower() == clean_u:
+            if u.get("role") == "admin":
+                raise ValueError("ไม่สามารถปิดสิทธิ์บัญชีผู้ดูแลระบบ (Admin) ได้")
+            u["disabled"] = bool(disabled)
+            save_users(users)
+            return True
+    return False
+
+def record_local_user_usage(username: str, event: str = "login", count: int = 1):
+    users = load_users()
+    clean_u = (username or "").strip().lower()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    changed = False
+    for u in users:
+        if u.get("username", "").strip().lower() == clean_u:
+            if event == "login":
+                u["login_count"] = int(u.get("login_count", 0)) + 1
+                u["last_login_at"] = now_str
+            elif event == "search":
+                u["search_count"] = int(u.get("search_count", 0)) + 1
+                u["total_ids_searched"] = int(u.get("total_ids_searched", 0)) + max(0, int(count))
+                u["last_used_at"] = now_str
+            changed = True
+            break
+    if changed:
+        save_users(users)
 
 def reset_user_devices(username: str):
     users = load_users()

@@ -774,14 +774,262 @@ const btnDoneUsers = document.getElementById('btn-done-users');
 const btnRefreshUsers = document.getElementById('btn-refresh-users');
 const btnCreateUser = document.getElementById('btn-create-user');
 const usersTableBody = document.getElementById('users-table-body');
+const adminUserSearch = document.getElementById('admin-user-search');
+let cachedAdminCustomers = [];
+
+function renderAdminCustomersTable(list) {
+  if (!usersTableBody) return;
+  const q = (adminUserSearch ? adminUserSearch.value : '').trim().toLowerCase();
+  const filtered = q
+    ? list.filter(u =>
+        (u.username || '').toLowerCase().includes(q) ||
+        (u.customer_name || u.name || '').toLowerCase().includes(q) ||
+        (u.phone || '').toLowerCase().includes(q)
+      )
+    : list;
+
+  if (!filtered.length) {
+    usersTableBody.innerHTML = `<tr><td colspan="6" class="p-5 text-center text-slate-500">ไม่พบข้อมูลผู้ใช้ที่ตรงกับเงื่อนไข</td></tr>`;
+    return;
+  }
+
+  usersTableBody.innerHTML = '';
+  filtered.forEach(u => {
+    const tr = document.createElement('tr');
+    const isDisabled = !!u.disabled || u.status === 'disabled';
+    const isExpired = u.status === 'expired';
+    const isAdmin = u.role === 'admin';
+    const isCurrent = (u.username || '').toLowerCase() === (authUser || '').toLowerCase();
+
+    tr.className = isDisabled
+      ? 'bg-rose-950/20 hover:bg-rose-950/35 transition-colors'
+      : 'hover:bg-slate-900/50 transition-colors';
+
+    const roleBadge = isAdmin
+      ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">Admin</span>`
+      : `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800 text-slate-300 border border-slate-700">Member</span>`;
+
+    const srcBadge = u.source === 'online'
+      ? `<span class="px-1.5 py-0.5 rounded text-[9px] bg-sky-500/15 text-sky-300 border border-sky-500/25" title="อนุมัติผ่านอีเมล / เซิร์ฟเวอร์กลาง">🌐 Online</span>`
+      : `<span class="px-1.5 py-0.5 rounded text-[9px] bg-slate-800 text-slate-400 border border-slate-700">💻 Local</span>`;
+
+    // Status column
+    let statusBadge = `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">🟢 เปิดใช้งาน</span>`;
+    if (isDisabled) {
+      statusBadge = `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/40">🚫 ปิดสิทธิ์แล้ว</span>`;
+    } else if (isExpired) {
+      statusBadge = `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">⏰ หมดอายุ</span>`;
+    }
+
+    // Duration / Days Used & Remaining
+    const daysUsed = Number(u.days_used || 0);
+    let durationHtml = '';
+    if (u.is_lifetime || !u.expire_date || u.expire_date === '9999-12-31') {
+      durationHtml = `
+        <div class="text-emerald-300 font-semibold text-[11px]">♾️ ตลอดชีพ</div>
+        <div class="text-[10px] text-slate-400">ใช้ไปแล้ว ${daysUsed} วัน</div>
+      `;
+    } else if (isExpired) {
+      durationHtml = `
+        <div class="text-rose-400 font-semibold text-[11px]">หมดอายุ (${u.expire_date})</div>
+        <div class="text-[10px] text-slate-400">ใช้ไปแล้ว ${daysUsed} วัน</div>
+      `;
+    } else {
+      durationHtml = `
+        <div class="text-sky-300 font-semibold text-[11px]">เหลือ ${u.days_left} วัน <span class="text-slate-400 font-normal">(${u.expire_date})</span></div>
+        <div class="text-[10px] text-slate-400">ใช้ไปแล้ว ${daysUsed} วัน</div>
+      `;
+    }
+
+    // Telemetry (Login count & Search count)
+    const logins = Number(u.login_count || 0);
+    const searches = Number(u.search_count || 0);
+    const totalIds = Number(u.total_ids_searched || 0);
+    const lastSeen = u.last_login_at || u.last_used_at || '-';
+    const telemetryHtml = `
+      <div class="text-white font-semibold text-[11px]">เข้าใช้ ${logins} ครั้ง <span class="text-sky-400 font-normal">| ค้น ${searches} ครั้ง (${totalIds} เลข)</span></div>
+      <div class="text-[10px] text-slate-400">ล่าสุด: ${lastSeen}</div>
+    `;
+
+    // Device Slots (Username + MAC/IP)
+    const slots = Array.isArray(u.device_slots) ? u.device_slots : [];
+    const devCnt = u.devices_count || slots.length || 0;
+    const maxDev = u.max_machines || u.max_devices || 3;
+    let slotDetailTooltip = slots.length
+      ? slots.map(s => `สิทธิ์ ${s.slot || 1}: MAC ${s.mac_address || s.mac || '-'} | IP ${s.ip_address || s.ip || s.public_ip || '-'} | ID ${s.machine_id || s.id || '-'}`).join('\n')
+      : 'ยังไม่มีเครื่องผูกสิทธิ์';
+    const firstSlot = slots[0];
+    const firstMacIp = firstSlot
+      ? `${firstSlot.mac_address || firstSlot.mac || (firstSlot.machine_id || '').slice(0, 12)} / ${firstSlot.ip_address || firstSlot.ip || firstSlot.public_ip || '-'}`
+      : 'ยังไม่มีเครื่อง';
+    const devHtml = `
+      <div title="${slotDetailTooltip.replace(/"/g, '&quot;')}" class="cursor-help">
+        <span class="px-2 py-0.5 rounded text-[11px] ${devCnt >= maxDev ? 'bg-amber-500/20 text-amber-300 font-semibold' : 'bg-slate-800 text-slate-200'}">${devCnt}/${maxDev} สิทธิ์</span>
+        <div class="text-[10px] text-slate-400 font-mono mt-0.5 truncate max-w-[175px] mx-auto">${firstMacIp}</div>
+      </div>
+    `;
+
+    const toggleBtn = !isAdmin
+      ? (isDisabled
+          ? `<button class="btn-user-toggle px-2 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-xs font-semibold border border-emerald-500/40" data-user="${u.username}" data-disable="0" title="เปิดสิทธิ์ให้กลับมาใช้งานได้">✅ เปิดสิทธิ์</button>`
+          : `<button class="btn-user-toggle px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 text-xs font-semibold border border-rose-500/40" data-user="${u.username}" data-disable="1" title="ระงับ/ปิดสิทธิ์ยูสเซอร์นี้ทันที">🚫 ปิดสิทธิ์</button>`)
+      : '';
+
+    const rawExp = (u.is_lifetime || u.expire_date === '9999-12-31') ? '' : (u.expire_date || '');
+
+    tr.innerHTML = `
+      <td class="p-2.5">
+        <div class="flex items-center gap-1.5">
+          <span class="font-mono text-white font-semibold">${u.username}</span>
+          ${roleBadge} ${srcBadge}
+        </div>
+        <div class="text-[10px] text-slate-400 mt-0.5">${u.customer_name || u.name || '-'}${u.phone && u.phone !== '-' ? ' • ' + u.phone : ''}</div>
+      </td>
+      <td class="p-2.5 text-center">${statusBadge}</td>
+      <td class="p-2.5 text-center">${durationHtml}</td>
+      <td class="p-2.5 text-center">${telemetryHtml}</td>
+      <td class="p-2.5 text-center">${devHtml}</td>
+      <td class="p-2.5 text-right space-x-1">
+        ${toggleBtn}
+        <button class="btn-user-edit px-2 py-1 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 text-xs border border-indigo-500/30" data-user="${u.username}" data-name="${u.customer_name || u.name || ''}" data-expire="${rawExp}" data-maxdev="${maxDev}" title="แก้ไข / ต่อวัน 7-360 วัน หรือตลอดชีพ">✏️ ต่อวัน</button>
+        ${!isAdmin ? `<button class="btn-user-reset-dev px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs border border-amber-500/30" data-user="${u.username}" title="ล้างประวัติ MAC/IP เพื่อให้ผูกเครื่องใหม่">💻 ล้างเครื่อง</button>` : ''}
+        <button class="btn-user-reset px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs border border-slate-700" data-user="${u.username}" title="เปลี่ยนรหัสผ่าน">🔑</button>
+        ${!isCurrent && !isAdmin ? `<button class="btn-user-del px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 text-xs border border-rose-500/30" data-user="${u.username}" title="ลบบัญชี">🗑️</button>` : ''}
+      </td>
+    `;
+    usersTableBody.appendChild(tr);
+  });
+
+  // 1-Click Disable / Enable User Toggle
+  document.querySelectorAll('.btn-user-toggle').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const u = e.currentTarget.getAttribute('data-user');
+      const shouldDisable = e.currentTarget.getAttribute('data-disable') === '1';
+      const actionLabel = shouldDisable ? '🚫 ปิดสิทธิ์การใช้งาน (ระงับทันที)' : '✅ เปิดสิทธิ์การใช้งานคืน';
+      if (!confirm(`ยืนยันต้องการ "${actionLabel}" สำหรับผู้ใช้ "${u}" ใช่หรือไม่?`)) return;
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        const r = await fetch(`/api/admin/customers/${encodeURIComponent(u)}/toggle-status`, {
+          method: 'POST',
+          headers: headers,
+          credentials: 'same-origin',
+          body: JSON.stringify({ disabled: shouldDisable })
+        });
+        const resData = await r.json();
+        if (r.ok) {
+          alert(resData.message || `${actionLabel} สำเร็จ`);
+          loadUsersList();
+        } else {
+          alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถเปลี่ยนสถานะได้'}`);
+        }
+      } catch (err) {
+        alert('เกิดข้อผิดพลาด: ' + err.message);
+      }
+    });
+  });
+
+  document.querySelectorAll('.btn-user-edit').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const u = e.currentTarget.getAttribute('data-user');
+      const name = e.currentTarget.getAttribute('data-name');
+      const expire = e.currentTarget.getAttribute('data-expire');
+      const maxdev = e.currentTarget.getAttribute('data-maxdev') || '3';
+
+      document.getElementById('edit-user-username').value = u;
+      document.getElementById('edit-user-name').value = name;
+      document.getElementById('edit-user-expire').value = expire;
+      document.getElementById('edit-user-maxdev').value = maxdev;
+
+      const modalEdit = document.getElementById('modal-edit-user');
+      if (modalEdit) modalEdit.classList.remove('hidden');
+    });
+  });
+
+  document.querySelectorAll('.btn-user-reset-dev').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const u = e.currentTarget.getAttribute('data-user');
+      if (!confirm(`ต้องการล้างสิทธิ์เครื่อง (MAC/IP) ที่ผูกไว้ของผู้ใช้ "${u}" ใช่หรือไม่?\n(ผู้ใช้จะสามารถผูกเครื่องใหม่เป็นสิทธิ์ที่ 1 ได้ทันที)`)) return;
+      try {
+        const headers = {};
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        const r = await fetch(`/api/admin/customers/${encodeURIComponent(u)}/reset-devices`, {
+          method: 'POST',
+          headers: headers,
+          credentials: 'same-origin'
+        });
+        const resData = await r.json();
+        if (r.ok) {
+          alert(`✅ ล้างสิทธิ์เครื่องสำหรับ ${u} เรียบร้อยแล้ว`);
+          loadUsersList();
+        } else {
+          alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถรีเซ็ตได้'}`);
+        }
+      } catch (err) {
+        alert('เกิดข้อผิดพลาด: ' + err.message);
+      }
+    });
+  });
+
+  document.querySelectorAll('.btn-user-reset').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const u = e.currentTarget.getAttribute('data-user');
+      const newPass = prompt(`ระบุรหัสผ่านใหม่สำหรับผู้ใช้ "${u}":`);
+      if (!newPass || !newPass.trim()) return;
+      try {
+        const r = await fetch(`/api/users/${encodeURIComponent(u)}/password`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${authToken}`
+          },
+          body: JSON.stringify({ password: newPass.trim() })
+        });
+        const resData = await r.json();
+        if (r.ok) {
+          alert(`✅ เปลี่ยนรหัสผ่านสำหรับ ${u} เรียบร้อยแล้ว`);
+        } else {
+          alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถเปลี่ยนรหัสได้'}`);
+        }
+      } catch (err) {
+        alert('เกิดข้อผิดพลาด: ' + err.message);
+      }
+    });
+  });
+
+  document.querySelectorAll('.btn-user-del').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const u = e.currentTarget.getAttribute('data-user');
+      if (!confirm(`ต้องการลบบัญชีผู้ใช้ "${u}" ออกจากระบบถาวรใช่หรือไม่?`)) return;
+      try {
+        const headers = {};
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        const r = await fetch(`/api/admin/customers/${encodeURIComponent(u)}`, {
+          method: 'DELETE',
+          headers: headers,
+          credentials: 'same-origin'
+        });
+        const resData = await r.json();
+        if (r.ok) {
+          alert(`✅ ลบผู้ใช้ ${u} เรียบร้อย`);
+          loadUsersList();
+        } else {
+          alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถลบได้'}`);
+        }
+      } catch (err) {
+        alert('เกิดข้อผิดพลาด: ' + err.message);
+      }
+    });
+  });
+}
 
 async function loadUsersList() {
   if (!usersTableBody) return;
-  usersTableBody.innerHTML = `<tr><td colspan="6" class="p-4 text-center text-slate-500">กำลังโหลดข้อมูลผู้ใช้...</td></tr>`;
+  usersTableBody.innerHTML = `<tr><td colspan="6" class="p-5 text-center text-slate-500">กำลังโหลดข้อมูลยูสเซอร์และสถิติจากเซิร์ฟเวอร์...</td></tr>`;
   try {
     const headers = {};
     if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-    const res = await fetch('/api/users', {
+    const res = await fetch('/api/admin/customers', {
       headers: headers,
       credentials: 'same-origin'
     });
@@ -795,143 +1043,38 @@ async function loadUsersList() {
       return;
     }
     const data = await res.json();
-    const users = data.users || [];
-    if (!users.length) {
-      usersTableBody.innerHTML = `<tr><td colspan="6" class="p-4 text-center text-slate-500">ไม่พบข้อมูลผู้ใช้</td></tr>`;
-      return;
-    }
-    usersTableBody.innerHTML = '';
-    users.forEach(u => {
-      const tr = document.createElement('tr');
-      tr.className = 'hover:bg-slate-900/50 transition-colors';
-      const isCurrent = (u.username || '').toLowerCase() === (authUser || '').toLowerCase();
-      const roleBadge = u.role === 'admin'
-        ? `<span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">Admin</span>`
-        : `<span class="px-2 py-0.5 rounded text-[11px] font-medium bg-slate-800 text-slate-300 border border-slate-700">Member</span>`;
+    const s = data.summary || {};
+    cachedAdminCustomers = data.customers || [];
 
-      // Expiration display
-      let expBadge = `<span class="text-slate-500 text-xs">ไม่จำกัด</span>`;
-      if (u.expire_date) {
-        const todayStr = new Date().toISOString().split('T')[0];
-        const isExp = todayStr > u.expire_date;
-        if (isExp) {
-          expBadge = `<span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/30">หมดอายุ (${u.expire_date})</span>`;
-        } else {
-          expBadge = `<span class="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">${u.expire_date}</span>`;
-        }
+    // Update KPI Summary Cards
+    const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+    setTxt('stat-total-users', `${s.total_users ?? cachedAdminCustomers.length} คน`);
+    setTxt('stat-total-members', `ลูกค้า (Member): ${s.total_members ?? 0} คน`);
+    setTxt('stat-active-users', `${s.active_users ?? 0} คน`);
+    setTxt('stat-blocked-users', `${(s.disabled_users || 0) + (s.expired_users || 0)} คน`);
+    setTxt('stat-blocked-detail', `ปิดสิทธิ์: ${s.disabled_users ?? 0} | หมดอายุ: ${s.expired_users ?? 0}`);
+    setTxt('stat-total-logins', `${s.total_logins ?? 0} ครั้ง`);
+    setTxt('stat-total-searches', `ค้นหา: ${s.total_searches ?? 0} ครั้ง (${s.total_ids_searched ?? 0} เลข)`);
+
+    const badge = document.getElementById('admin-central-badge');
+    if (badge) {
+      if (s.central_connected) {
+        badge.textContent = '🌐 ซิงก์เซิร์ฟเวอร์กลางสำเร็จ';
+        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+      } else {
+        badge.textContent = '💻 โหมดฐานข้อมูลเครื่องนี้';
+        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30';
       }
+    }
 
-      // Device quota display
-      const devCnt = u.devices_count || 0;
-      const maxDev = u.max_devices || 2;
-      const devBadge = `<span class="px-2 py-0.5 rounded text-[11px] ${devCnt >= maxDev ? 'bg-amber-500/20 text-amber-300 font-semibold' : 'bg-slate-800 text-slate-300'}">${devCnt}/${maxDev} เครื่อง</span>`;
-
-      tr.innerHTML = `
-        <td class="p-2.5 font-mono text-white font-medium">${u.username}</td>
-        <td class="p-2.5 text-slate-300">${u.name || '-'}</td>
-        <td class="p-2.5">${roleBadge}</td>
-        <td class="p-2.5 text-center">${expBadge}</td>
-        <td class="p-2.5 text-center">${devBadge}</td>
-        <td class="p-2.5 text-right space-x-1.5">
-          <button class="btn-user-edit px-2 py-1 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 text-xs border border-indigo-500/30" data-user="${u.username}" data-name="${u.name || ''}" data-expire="${u.expire_date || ''}" data-maxdev="${u.max_devices || 2}" title="แก้ไขโปรโมชั่น / วันหมดอายุ / โควต้าเครื่อง">✏️ แก้ไข</button>
-          ${u.role !== 'admin' ? `<button class="btn-user-reset-dev px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs border border-amber-500/30" data-user="${u.username}" title="ล้างประวัติเครื่องเพื่อให้ผูกเครื่องใหม่">💻 ล้างเครื่อง</button>` : ''}
-          <button class="btn-user-reset px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs border border-slate-700" data-user="${u.username}">🔑 รหัสผ่าน</button>
-          ${!isCurrent ? `<button class="btn-user-del px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-xs border border-rose-500/30" data-user="${u.username}">🗑️ ลบ</button>` : `<span class="text-[11px] text-slate-500 italic pl-1">(บัญชีนี้)</span>`}
-        </td>
-      `;
-      usersTableBody.appendChild(tr);
-    });
-
-    document.querySelectorAll('.btn-user-edit').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        const u = e.currentTarget.getAttribute('data-user');
-        const name = e.currentTarget.getAttribute('data-name');
-        const expire = e.currentTarget.getAttribute('data-expire');
-        const maxdev = e.currentTarget.getAttribute('data-maxdev') || '2';
-
-        document.getElementById('edit-user-username').value = u;
-        document.getElementById('edit-user-name').value = name;
-        document.getElementById('edit-user-expire').value = expire;
-        document.getElementById('edit-user-maxdev').value = maxdev;
-
-        const modalEdit = document.getElementById('modal-edit-user');
-        if (modalEdit) modalEdit.classList.remove('hidden');
-      });
-    });
-
-    document.querySelectorAll('.btn-user-reset-dev').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const u = e.currentTarget.getAttribute('data-user');
-        if (!confirm(`ต้องการรีเซ็ตประวัติเครื่องที่ผูกไว้ของผู้ใช้ "${u}" ใช่หรือไม่?\n(ผู้ใช้จะสามารถผูกคอมเครื่องใหม่ได้ทันที)`)) return;
-        try {
-          const r = await fetch(`/api/users/${encodeURIComponent(u)}/reset-devices`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${authToken}` }
-          });
-          const resData = await r.json();
-          if (r.ok) {
-            alert(`✅ รีเซ็ตเครื่องสำหรับ ${u} เรียบร้อยแล้ว`);
-            loadUsersList();
-          } else {
-            alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถรีเซ็ตได้'}`);
-          }
-        } catch (err) {
-          alert('เกิดข้อผิดพลาด: ' + err.message);
-        }
-      });
-    });
-
-    document.querySelectorAll('.btn-user-reset').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const u = e.currentTarget.getAttribute('data-user');
-        const newPass = prompt(`ระบุรหัสผ่านใหม่สำหรับผู้ใช้ "${u}":`);
-        if (!newPass || !newPass.trim()) return;
-        try {
-          const r = await fetch(`/api/users/${encodeURIComponent(u)}/password`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${authToken}`
-            },
-            body: JSON.stringify({ password: newPass.trim() })
-          });
-          const resData = await r.json();
-          if (r.ok) {
-            alert(`✅ เปลี่ยนรหัสผ่านสำหรับ ${u} เรียบร้อยแล้ว`);
-          } else {
-            alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถเปลี่ยนรหัสได้'}`);
-          }
-        } catch (err) {
-          alert('เกิดข้อผิดพลาด: ' + err.message);
-        }
-      });
-    });
-
-    document.querySelectorAll('.btn-user-del').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const u = e.currentTarget.getAttribute('data-user');
-        if (!confirm(`ต้องการลบบัญชีผู้ใช้ "${u}" ใช่หรือไม่?`)) return;
-        try {
-          const r = await fetch(`/api/users/${encodeURIComponent(u)}`, {
-            method: 'DELETE',
-            headers: { 'Authorization': `Bearer ${authToken}` }
-          });
-          const resData = await r.json();
-          if (r.ok) {
-            alert(`✅ ลบผู้ใช้ ${u} เรียบร้อย`);
-            loadUsersList();
-          } else {
-            alert(`❌ เกิดข้อผิดพลาด: ${resData.detail || 'ไม่สามารถลบได้'}`);
-          }
-        } catch (err) {
-          alert('เกิดข้อผิดพลาด: ' + err.message);
-        }
-      });
-    });
-
+    renderAdminCustomersTable(cachedAdminCustomers);
   } catch (err) {
     usersTableBody.innerHTML = `<tr><td colspan="6" class="p-4 text-center text-rose-400">เกิดข้อผิดพลาด: ${err.message}</td></tr>`;
   }
+}
+
+if (adminUserSearch) {
+  adminUserSearch.addEventListener('input', () => renderAdminCustomersTable(cachedAdminCustomers));
 }
 
 if (btnUsersMgmt) {
@@ -958,19 +1101,24 @@ if (btnCloseUsers) btnCloseUsers.addEventListener('click', () => modalUsers.clas
 if (btnDoneUsers) btnDoneUsers.addEventListener('click', () => modalUsers.classList.add('hidden'));
 if (btnRefreshUsers) btnRefreshUsers.addEventListener('click', loadUsersList);
 
-// Quick +30 days button
-const btnQuick1Month = document.getElementById('btn-quick-1month');
-if (btnQuick1Month) {
-  btnQuick1Month.addEventListener('click', () => {
-    const d = new Date();
-    d.setDate(d.getDate() + 30);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
+// Quick duration buttons for New User (7, 15, 30, 60, 90, 360 days & Lifetime)
+document.querySelectorAll('.btn-new-quick-days').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const days = parseInt(btn.getAttribute('data-new-days') || '30', 10);
     const inp = document.getElementById('new-user-expire');
-    if (inp) inp.value = `${yyyy}-${mm}-${dd}`;
+    if (!inp) return;
+    if (days >= 99999) {
+      inp.value = '';
+    } else {
+      const d = new Date();
+      d.setDate(d.getDate() + days);
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      inp.value = `${yyyy}-${mm}-${dd}`;
+    }
   });
-}
+});
 
 if (btnCreateUser) {
   btnCreateUser.addEventListener('click', async () => {
@@ -978,7 +1126,7 @@ if (btnCreateUser) {
     const upass = document.getElementById('new-user-pass').value.trim();
     const ufullname = document.getElementById('new-user-fullname').value.trim();
     const uexpire = document.getElementById('new-user-expire').value;
-    const umaxdev = parseInt(document.getElementById('new-user-maxdev').value || '2', 10);
+    const umaxdev = parseInt(document.getElementById('new-user-maxdev').value || '3', 10);
     const urole = document.getElementById('new-user-role').value;
 
     if (!uname || !upass) {
@@ -1004,7 +1152,7 @@ if (btnCreateUser) {
       });
       const data = await res.json();
       if (res.ok) {
-        alert(`✅ สร้างผู้ใช้งาน "${uname}" เรียบร้อยแล้ว (โควต้า ${umaxdev} เครื่อง, หมดอายุ: ${uexpire || 'ไม่จำกัด'})`);
+        alert(`✅ สร้างผู้ใช้งาน "${uname}" เรียบร้อยแล้ว (โควต้า ${umaxdev} สิทธิ์, หมดอายุ: ${uexpire || 'ตลอดชีพ ♾️'})`);
         document.getElementById('new-user-name').value = '';
         document.getElementById('new-user-pass').value = '';
         document.getElementById('new-user-fullname').value = '';
@@ -1024,8 +1172,6 @@ const modalEditUser = document.getElementById('modal-edit-user');
 const btnCloseEditUser = document.getElementById('btn-close-edit-user');
 const btnCancelEditUser = document.getElementById('btn-cancel-edit-user');
 const btnSaveEditUser = document.getElementById('btn-save-edit-user');
-const btnEditAdd30 = document.getElementById('btn-edit-add-30');
-const btnEditAdd60 = document.getElementById('btn-edit-add-60');
 const btnEditUnlimited = document.getElementById('btn-edit-unlimited');
 
 function addDaysToDateInput(inpId, days) {
@@ -1045,8 +1191,13 @@ function addDaysToDateInput(inpId, days) {
   inp.value = `${yyyy}-${mm}-${dd}`;
 }
 
-if (btnEditAdd30) btnEditAdd30.addEventListener('click', () => addDaysToDateInput('edit-user-expire', 30));
-if (btnEditAdd60) btnEditAdd60.addEventListener('click', () => addDaysToDateInput('edit-user-expire', 60));
+document.querySelectorAll('.btn-edit-quick-days').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const days = parseInt(btn.getAttribute('data-edit-days') || '30', 10);
+    addDaysToDateInput('edit-user-expire', days);
+  });
+});
+
 if (btnEditUnlimited) btnEditUnlimited.addEventListener('click', () => {
   const inp = document.getElementById('edit-user-expire');
   if (inp) inp.value = '';
@@ -1060,25 +1211,28 @@ if (btnSaveEditUser) {
     const u = document.getElementById('edit-user-username').value;
     const name = document.getElementById('edit-user-name').value.trim();
     const expire = document.getElementById('edit-user-expire').value;
-    const maxdev = parseInt(document.getElementById('edit-user-maxdev').value, 10) || 2;
+    const maxdev = parseInt(document.getElementById('edit-user-maxdev').value, 10) || 3;
 
     try {
       btnSaveEditUser.disabled = true;
       btnSaveEditUser.textContent = 'กำลังบันทึก...';
       const headers = { 'Content-Type': 'application/json' };
       if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-      const res = await fetch(`/api/users/${encodeURIComponent(u)}`, {
+      const res = await fetch(`/api/admin/customers/${encodeURIComponent(u)}`, {
         method: 'PUT',
         headers: headers,
+        credentials: 'same-origin',
         body: JSON.stringify({
+          customer_name: name,
           name: name,
-          expire_date: expire,
+          expire_date: expire || '9999-12-31',
+          max_machines: maxdev,
           max_devices: maxdev
         })
       });
       const data = await res.json();
       if (res.ok) {
-        alert(`✅ อัปเดตข้อมูลผู้ใช้ "${u}" เรียบร้อยแล้ว (โควต้า ${maxdev} เครื่อง, วันหมดอายุ: ${expire || 'ไม่จำกัด'})`);
+        alert(`✅ อัปเดตสิทธิ์ผู้ใช้ "${u}" เรียบร้อยแล้ว (โควต้า ${maxdev} สิทธิ์, วันหมดอายุ: ${expire || 'ตลอดชีพ ♾️'})`);
         if (modalEditUser) modalEditUser.classList.add('hidden');
         loadUsersList();
       } else {
@@ -1308,9 +1462,6 @@ const btnCloseLicenseGen = document.getElementById('btn-close-license-gen');
 const btnCancelLicenseGen = document.getElementById('btn-cancel-license-gen');
 const genLicCustomer = document.getElementById('gen-lic-customer');
 const genLicExpire = document.getElementById('gen-lic-expire');
-const btnGenAdd30 = document.getElementById('btn-gen-add-30');
-const btnGenAdd90 = document.getElementById('btn-gen-add-90');
-const btnGenAdd365 = document.getElementById('btn-gen-add-365');
 const btnGenUseMyMachine = document.getElementById('btn-gen-use-my-machine');
 const genLicMch1 = document.getElementById('gen-lic-mch-1');
 const genLicMch2 = document.getElementById('gen-lic-mch-2');
@@ -1319,6 +1470,9 @@ const btnDoLicenseGen = document.getElementById('btn-do-license-gen');
 const genLicResultBox = document.getElementById('gen-lic-result-box');
 const genLicOutput = document.getElementById('gen-lic-output');
 const btnCopyGenLic = document.getElementById('btn-copy-gen-lic');
+let cachedMacAddress = '';
+let cachedLanIp = '';
+let sessionTelemetrySent = false;
 
 async function checkLicenseStatus(autoOpenModalOnInvalid = false) {
   try {
@@ -1326,34 +1480,41 @@ async function checkLicenseStatus(autoOpenModalOnInvalid = false) {
     const data = await res.json();
     cachedLicenseData = data;
     cachedCurrentMachineId = data.current_machine || '';
+    cachedMacAddress = data.mac_address || '';
+    cachedLanIp = data.lan_ip || '';
 
     if (licMachineId) {
       licMachineId.value = cachedCurrentMachineId || 'ไม่สามารถระบุรหัสเครื่องได้';
+    }
+    const licMacIpInfo = document.getElementById('lic-mac-ip-info');
+    if (licMacIpInfo) {
+      licMacIpInfo.textContent = `MAC: ${cachedMacAddress || '-'} | IP: ${cachedLanIp || '-'}`;
     }
 
     // Configure Mailto link
     if (btnMailLicense) {
       const subject = encodeURIComponent(`ขอรหัสเปิดใช้งาน Customer Data Hub [${cachedCurrentMachineId}]`);
       const body = encodeURIComponent(
-        `เรียน คุณมงคล,\n\nขอเปิดใช้งานโปรแกรม Customer Data Hub สำหรับเครื่องนี้ครับ\n- รหัสประจำเครื่อง (Machine ID): ${cachedCurrentMachineId}\n- ชื่อลูกค้า/บริษัท: [กรุณาระบุ]\n- เบอร์โทรศัพท์ติดต่อ: [กรุณาระบุ]\n\nขอบคุณครับ`
+        `เรียน คุณมงคล,\n\nขอเปิดใช้งานโปรแกรม Customer Data Hub สำหรับเครื่องนี้ครับ\n- รหัสประจำเครื่อง (Machine ID): ${cachedCurrentMachineId}\n- MAC Address: ${cachedMacAddress}\n- LAN IP: ${cachedLanIp}\n- ชื่อลูกค้า/บริษัท: [กรุณาระบุ]\n- เบอร์โทรศัพท์ติดต่อ: [กรุณาระบุ]\n\nขอบคุณครับ`
       );
       btnMailLicense.href = `mailto:${data.contact_email || 'mongkholkp001@gmail.com'}?subject=${subject}&body=${body}`;
     }
 
     if (data.valid) {
-      // Valid License UI
+      const isLifetime = !!data.is_lifetime || data.expire_date === 'ตลอดชีพ' || (data.days_left && data.days_left >= 90000);
+      const daysLabel = isLifetime ? 'ตลอดชีพ ♾️' : `เหลือ ${data.days_left} วัน`;
+
       if (licenseIndicator) {
         licenseIndicator.className = 'w-2 h-2 rounded-full bg-emerald-400';
       }
       if (licenseBadgeText) {
-        licenseBadgeText.textContent = `ใบอนุญาต: ${data.customer} (เหลือ ${data.days_left} วัน)`;
+        licenseBadgeText.textContent = `ใบอนุญาต: ${data.customer} (${daysLabel})`;
       }
       if (btnLicenseBadge) {
         btnLicenseBadge.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 text-xs font-medium border border-emerald-500/30 transition-colors';
-        btnLicenseBadge.title = `ใบอนุญาต: ${data.customer}\nหมดอายุ: ${data.expire_date} (อีก ${data.days_left} วัน)\nเครื่องที่ ${data.machine_slot || 1} จากทั้งหมด ${data.max_machines || 3} เครื่อง\nคลิกเพื่อดูรายละเอียด`;
+        btnLicenseBadge.title = `ใบอนุญาต: ${data.customer}\nหมดอายุ: ${isLifetime ? 'ตลอดชีพ' : data.expire_date} (${daysLabel})\nสิทธิ์ที่ ${data.machine_slot || 1} จากทั้งหมด ${data.max_machines || 3} สิทธิ์\nMAC: ${cachedMacAddress} | IP: ${cachedLanIp}\nคลิกเพื่อดูรายละเอียด`;
       }
 
-      // Update Modal banner if open
       if (licStatusBanner) {
         licStatusBanner.className = 'p-3.5 rounded-xl border text-xs flex items-start gap-3 bg-emerald-500/10 border-emerald-500/30 text-emerald-200';
       }
@@ -1362,37 +1523,60 @@ async function checkLicenseStatus(autoOpenModalOnInvalid = false) {
         licStatusTitle.className = 'font-semibold text-emerald-300';
       }
       if (licStatusDesc) {
-        licStatusDesc.textContent = `ใช้งานได้ถึง: ${data.expire_date} (เหลือ ${data.days_left} วัน) | อนุมัติเครื่องที่ ${data.machine_slot || 1}/${data.max_machines || 3} เครื่อง`;
+        licStatusDesc.textContent = `ใช้งานได้ถึง: ${isLifetime ? 'ตลอดชีพ ♾️' : data.expire_date} (${daysLabel}) | สิทธิ์ที่ ${data.machine_slot || 1}/${data.max_machines || 3}`;
+      }
+
+      // Report 1 session login telemetry event so Admin sees exact login counts
+      if (!sessionTelemetrySent && data.customer) {
+        sessionTelemetrySent = true;
+        fetch('/api/license/telemetry', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: data.customer,
+            machine_id: cachedCurrentMachineId,
+            mac_address: cachedMacAddress,
+            lan_ip: cachedLanIp,
+            event: 'login',
+            count: 1
+          })
+        }).catch(() => {});
       }
     } else {
-      // Invalid / Expired / Unauthorized Machine UI
+      const isRevoked = data.status === 'REVOKED' || !!data.disabled;
       if (licenseIndicator) {
         licenseIndicator.className = 'w-2 h-2 rounded-full bg-rose-500 animate-pulse';
       }
       if (licenseBadgeText) {
-        licenseBadgeText.textContent = data.status === 'EXPIRED' ? '⚠️ ใบอนุญาตหมดอายุ' : '🔒 ยังไม่เปิดใช้งาน';
+        licenseBadgeText.textContent = isRevoked
+          ? '🚫 ถูกปิดสิทธิ์โดย Admin'
+          : (data.status === 'EXPIRED' ? '⚠️ ใบอนุญาตหมดอายุ' : '🔒 ยังไม่เปิดใช้งาน');
       }
       if (btnLicenseBadge) {
         btnLicenseBadge.className = 'flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-xs font-semibold border border-rose-500/40 transition-colors animate-pulse';
-        btnLicenseBadge.title = `${data.message || 'ใบอนุญาตไม่ถูกต้อง'}\nคลิกเพื่อใส่รหัสเปิดใช้งาน`;
+        btnLicenseBadge.title = `${data.message || 'ใบอนุญาตไม่ถูกต้อง'}\nคลิกเพื่อดูรายละเอียด`;
       }
 
       if (licStatusBanner) {
         licStatusBanner.className = 'p-3.5 rounded-xl border text-xs flex items-start gap-3 bg-rose-500/15 border-rose-500/40 text-rose-200';
       }
       if (licStatusTitle) {
-        licStatusTitle.textContent = `⚠️ ${data.message || 'ยังไม่เปิดใช้งานใบอนุญาตบนเครื่องนี้'}`;
+        licStatusTitle.textContent = isRevoked
+          ? `⛔ ${data.message || 'บัญชีผู้ใช้นี้ถูกปิดสิทธิ์การใช้งานโดยผู้ดูแลระบบ'}`
+          : `⚠️ ${data.message || 'ยังไม่เปิดใช้งานใบอนุญาตบนเครื่องนี้'}`;
         licStatusTitle.className = 'font-semibold text-rose-300';
       }
       if (licStatusDesc) {
-        licStatusDesc.textContent = `กรุณาส่งรหัสเครื่องนี้ให้ผู้ดูแลระบบ (mongkholkp001@gmail.com) เพื่อรับรหัสเปิดใช้งาน (License Key)`;
+        licStatusDesc.textContent = isRevoked
+          ? `กรุณาติดต่อผู้ดูแลระบบ (${data.contact_email || 'mongkholkp001@gmail.com'}) เพื่อขอเปิดสิทธิ์ใช้งานใหม่`
+          : `กรุณาส่งรหัสเครื่องนี้ให้ผู้ดูแลระบบ (mongkholkp001@gmail.com) เพื่อรับรหัสเปิดใช้งาน (License Key)`;
       }
 
       if (autoOpenModalOnInvalid && modalLicense) {
         modalLicense.classList.remove('hidden');
       }
 
-      // Background listener for online approval from Admin email
+      // Background listener for online approval/re-enable from Admin
       startPollingForApproval();
     }
   } catch (err) {
@@ -1463,7 +1647,7 @@ function startPollingForApproval() {
   approvalPollInterval = setInterval(async () => {
     if (!cachedCurrentMachineId) return;
     try {
-      const res = await fetch(`/api/license/check-online?mch=${encodeURIComponent(cachedCurrentMachineId)}`);
+      const res = await fetch(`/api/license/check-online?mch=${encodeURIComponent(cachedCurrentMachineId)}&mac=${encodeURIComponent(cachedMacAddress)}&lan_ip=${encodeURIComponent(cachedLanIp)}`);
       const data = await res.json();
       if (data.approved) {
         clearInterval(approvalPollInterval);
@@ -1527,7 +1711,9 @@ if (btnSendEmailRequest) {
           password: password,
           customer_name: custName || username,
           phone: phone,
-          machine_id: cachedCurrentMachineId
+          machine_id: cachedCurrentMachineId,
+          mac_address: cachedMacAddress,
+          lan_ip: cachedLanIp
         })
       });
       const data = await res.json();
@@ -1625,14 +1811,22 @@ if (btnCloseLicenseGen) btnCloseLicenseGen.addEventListener('click', () => modal
 if (btnCancelLicenseGen) btnCancelLicenseGen.addEventListener('click', () => modalLicenseGen.classList.add('hidden'));
 
 function setGenExpireDays(days) {
+  if (!genLicExpire) return;
+  if (days >= 99999) {
+    genLicExpire.value = '9999-12-31';
+    return;
+  }
   const d = new Date();
   d.setDate(d.getDate() + days);
-  if (genLicExpire) genLicExpire.value = d.toISOString().split('T')[0];
+  genLicExpire.value = d.toISOString().split('T')[0];
 }
 
-if (btnGenAdd30) btnGenAdd30.addEventListener('click', () => setGenExpireDays(30));
-if (btnGenAdd90) btnGenAdd90.addEventListener('click', () => setGenExpireDays(90));
-if (btnGenAdd365) btnGenAdd365.addEventListener('click', () => setGenExpireDays(365));
+document.querySelectorAll('.btn-gen-quick-days').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const days = parseInt(btn.getAttribute('data-gen-days') || '30', 10);
+    setGenExpireDays(days);
+  });
+});
 
 if (btnGenUseMyMachine) {
   btnGenUseMyMachine.addEventListener('click', () => {

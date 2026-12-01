@@ -73,17 +73,23 @@ async def get_current_user(
 
     raise HTTPException(status_code=401, detail="Not authenticated")
 
-def authenticate_user(username: str, password: str, device_id: str = "", client_ip: str = "") -> dict:
+def authenticate_user(username: str, password: str, device_id: str = "", client_ip: str = "", mac_address: str = "") -> dict:
     """
-    Validates username and password, then checks expiration and hardware/device limits (max 2 devices).
-    Returns {"ok": True, "user": user_dict} or raises HTTPException with specific clear Thai message.
+    Validates username and password, checks disabled status, expiration (including Lifetime),
+    enforces 2-condition device counting (Username + MAC/IP), and tracks login count.
     """
     from datetime import datetime
     from backend.storage import get_user, load_config, save_users, load_users
+    from backend.license_manager import is_lifetime_expire, get_mac_address, get_lan_ip, record_customer_telemetry
+
     clean_u = (username or "").strip()
     clean_p = (password or "").strip()
     if not clean_u or not clean_p:
         raise HTTPException(status_code=401, detail="กรุณากรอกชื่อผู้ใช้และรหัสผ่าน")
+
+    eff_mac = (mac_address or "").strip().upper() or get_mac_address()
+    eff_ip = (client_ip or "").strip() or get_lan_ip()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     u = get_user(clean_u)
     if not u:
@@ -93,11 +99,15 @@ def authenticate_user(username: str, password: str, device_id: str = "", client_
             customers = load_online_customers()
             cust_rec = customers.get(clean_u.lower())
             if cust_rec:
+                if cust_rec.get("disabled"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="⛔ บัญชีผู้ใช้นี้ถูกปิดสิทธิ์การใช้งานโดยผู้ดูแลระบบ กรุณาติดต่อผู้ดูแลระบบ"
+                    )
                 stored_hash = cust_rec.get("password_hash", "")
                 if stored_hash and verify_user_password(clean_p, stored_hash):
-                    # Check expiration date
                     exp_str = str(cust_rec.get("expire_date", "")).strip()
-                    if exp_str:
+                    if exp_str and not is_lifetime_expire(exp_str):
                         try:
                             exp_dt = datetime.strptime(exp_str, "%Y-%m-%d")
                             if time.time() > exp_dt.timestamp() + 86399:
@@ -107,6 +117,20 @@ def authenticate_user(username: str, password: str, device_id: str = "", client_
                                 )
                         except ValueError:
                             pass
+                    # Track login telemetry & 2-condition slot
+                    tel = record_customer_telemetry(
+                        username=clean_u,
+                        machine_id=device_id,
+                        mac_address=eff_mac,
+                        lan_ip=eff_ip,
+                        public_ip=client_ip,
+                        event="login"
+                    )
+                    if tel.get("slot_exceeded"):
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"บัญชีนี้ถูกผูกใช้งานครบโควต้า {cust_rec.get('max_machines', 3)} สิทธิ์แล้ว ไม่สามารถเข้าใช้งานจากเครื่อง/IP ใหม่ได้ กรุณาติดต่อผู้ดูแลระบบ"
+                        )
                     return {
                         "ok": True,
                         "username": clean_u,
@@ -130,54 +154,79 @@ def authenticate_user(username: str, password: str, device_id: str = "", client_
     if not secrets.compare_digest(clean_p, expected_p):
         raise HTTPException(status_code=401, detail="ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
 
-    # 1. Check expiration date (Admin is never expired)
+    # 0. Check Disabled / Revoked status (Admin is never disabled)
+    if u.get("role") != "admin" and u.get("disabled"):
+        raise HTTPException(
+            status_code=403,
+            detail="⛔ บัญชีผู้ใช้นี้ถูกปิดสิทธิ์การใช้งานโดยผู้ดูแลระบบ กรุณาติดต่อผู้ดูแลระบบ"
+        )
+
+    # 1. Check expiration date (Admin & Lifetime are never expired)
     if u.get("role") != "admin":
         expire_str = str(u.get("expire_date", "")).strip()
-        if expire_str:
+        if expire_str and not is_lifetime_expire(expire_str):
             try:
-                # Expect YYYY-MM-DD
                 exp_dt = datetime.strptime(expire_str, "%Y-%m-%d")
-                # Set to end of day 23:59:59
                 exp_ts = exp_dt.timestamp() + 86399
                 if time.time() > exp_ts:
                     raise HTTPException(
-                        status_code=403, 
+                        status_code=403,
                         detail=f"บัญชีผู้ใช้นี้หมดอายุการใช้งานแล้ว (หมดอายุเมื่อ: {expire_str}) กรุณาติดต่อผู้ดูแลระบบเพื่อต่ออายุ"
                     )
             except ValueError:
                 pass
 
-    # 2. Check Device / MAC Address limit (Max 2 devices) (Admin is exempt)
-    if u.get("role") != "admin" and device_id:
-        max_dev = int(u.get("max_devices") or 2)
-        users = load_users()
-        for target_u in users:
-            if target_u.get("username", "").strip().lower() == clean_u.lower():
+    # 2. Check 2-Condition Device Rule (Username + MAC/IP) & increment login_count
+    users = load_users()
+    for target_u in users:
+        if target_u.get("username", "").strip().lower() == clean_u.lower():
+            target_u["login_count"] = int(target_u.get("login_count", 0)) + 1
+            target_u["last_login_at"] = now_str
+
+            if target_u.get("role") != "admin":
+                max_dev = int(target_u.get("max_devices") or 3)
                 devices = target_u.get("devices")
                 if not isinstance(devices, list):
                     devices = []
-                
-                # Check if device_id is already registered
-                existing_dev = next((d for d in devices if d.get("id") == device_id), None)
+
+                # Match Condition 1 (same user) + Condition 2 (MAC + IP)
+                existing_dev = None
+                for d in devices:
+                    d_mac = str(d.get("mac", "")).strip().upper()
+                    d_ip = str(d.get("ip", "")).strip()
+                    d_id = str(d.get("id", "")).strip()
+                    if d_mac and eff_mac:
+                        if d_mac == eff_mac and (not d_ip or not eff_ip or d_ip == eff_ip):
+                            existing_dev = d
+                            break
+                    elif device_id and d_id == device_id:
+                        existing_dev = d
+                        break
+
                 if existing_dev:
                     existing_dev["last_seen"] = int(time.time())
-                    existing_dev["ip"] = client_ip or existing_dev.get("ip", "")
+                    existing_dev["mac"] = eff_mac or existing_dev.get("mac", "")
+                    existing_dev["ip"] = eff_ip or existing_dev.get("ip", "")
+                    existing_dev["login_count"] = int(existing_dev.get("login_count", 0)) + 1
                 else:
                     if len(devices) >= max_dev:
                         raise HTTPException(
                             status_code=403,
-                            detail=f"บัญชีนี้ถูกผูกใช้งานครบโควต้า {max_dev} เครื่องแล้ว ไม่สามารถเข้าใช้งานจากเครื่องใหม่ได้ กรุณาติดต่อผู้ดูแลระบบเพื่อรีเซ็ตเครื่อง"
+                            detail=f"บัญชีนี้ถูกผูกใช้งานครบโควต้า {max_dev} สิทธิ์แล้ว ไม่สามารถเข้าใช้งานจากเครื่อง/IP ใหม่ได้ กรุณาติดต่อผู้ดูแลระบบเพื่อรีเซ็ตเครื่อง"
                         )
                     devices.append({
-                        "id": device_id,
-                        "ip": client_ip,
+                        "id": device_id or eff_mac,
+                        "mac": eff_mac,
+                        "ip": eff_ip,
                         "first_seen": int(time.time()),
-                        "last_seen": int(time.time())
+                        "last_seen": int(time.time()),
+                        "login_count": 1
                     })
                 target_u["devices"] = devices
-                save_users(users)
-                u = target_u
-                break
+
+            save_users(users)
+            u = target_u
+            break
 
     return {"ok": True, "username": u["username"], "role": u.get("role", "member"), "name": u.get("name", u["username"])}
 

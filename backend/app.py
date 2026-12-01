@@ -15,7 +15,7 @@ from backend.storage import (
     BUNDLE_DIR, BASE_DIR, DATA_DIR, RESULTS_DIR, load_config, save_config,
     parse_excel_cids, parse_cids_from_text,
     load_users, save_users, get_user, add_user, update_user_password, delete_user,
-    reset_user_devices, update_user_details
+    reset_user_devices, update_user_details, set_user_disabled, record_local_user_usage
 )
 from backend.auth import (
     authenticate_user, create_session_token, get_current_user,
@@ -26,17 +26,29 @@ import requests
 from backend.unified_engine import job_manager, UnifiedJobState
 from backend.license_manager import (
     get_machine_id,
+    get_mac_address,
+    get_client_fingerprint,
     get_current_license_status,
     save_and_activate_license,
     generate_license_key,
     CONTACT_EMAIL,
     CENTRAL_SERVER_URL,
+    MASTER_SIGNING_SECRET,
+    LIFETIME_DAYS,
+    LIFETIME_EXPIRE_DATE,
+    is_lifetime_expire,
     check_customer_quota,
     check_user_quota,
     create_approval_token,
     verify_approval_token,
     record_approval,
-    get_online_activation
+    get_online_activation,
+    record_customer_telemetry,
+    list_all_online_customers,
+    set_customer_disabled,
+    update_customer_license_admin,
+    reset_customer_devices,
+    delete_online_customer
 )
 
 app = FastAPI(title="Siamchai & TrueCorp Unified Extractor")
@@ -139,7 +151,146 @@ class LicenseEmailRequest(BaseModel):
     phone: Optional[str] = ""
     email: Optional[str] = ""
     machine_id: str
+    mac_address: Optional[str] = ""
+    lan_ip: Optional[str] = ""
     note: Optional[str] = ""
+
+class ToggleStatusRequest(BaseModel):
+    disabled: bool
+
+class AdminCustomerUpdateRequest(BaseModel):
+    customer_name: Optional[str] = None
+    name: Optional[str] = None
+    days: Optional[int] = None
+    expire_date: Optional[str] = None
+    max_machines: Optional[int] = None
+    max_devices: Optional[int] = None
+
+class TelemetryRequest(BaseModel):
+    username: Optional[str] = ""
+    machine_id: Optional[str] = ""
+    mac_address: Optional[str] = ""
+    lan_ip: Optional[str] = ""
+    event: str = "login"
+    count: Optional[int] = 1
+
+_live_status_cache = {"ts": 0.0, "data": None}
+
+def _is_central_server(request: Optional[Request] = None) -> bool:
+    host_hdr = ((request.headers.get("host") or "") if request else "").lower()
+    url_str = (str(request.url) if request else "").lower()
+    return (
+        "119.10.137.52" in host_hdr
+        or "119.10.137.52" in get_lan_ip()
+        or os.path.exists("/root/siamchai-true-extractor")
+        or os.environ.get("IS_CENTRAL_SERVER") == "1"
+        or CENTRAL_SERVER_URL.lower().rstrip('/') in url_str
+    )
+
+def _has_admin_secret(request: Request) -> bool:
+    hdr = (request.headers.get("x-admin-secret") or "").strip()
+    return bool(hdr) and hdr == MASTER_SIGNING_SECRET
+
+def _send_telemetry_async(username: str, event: str = "login", count: int = 1, is_central: bool = False):
+    """Non-blocking telemetry reporter to local DB and Central VPS Server."""
+    def _worker():
+        fp = get_client_fingerprint()
+        clean_u = (username or "").strip()
+        try:
+            record_local_user_usage(clean_u, event=event, count=count)
+        except Exception:
+            pass
+        try:
+            record_customer_telemetry(
+                username=clean_u,
+                machine_id=fp["machine_id"],
+                mac_address=fp["mac_address"],
+                lan_ip=fp["lan_ip"],
+                event=event,
+                count=count
+            )
+        except Exception:
+            pass
+        if not is_central:
+            try:
+                requests.post(
+                    f"{CENTRAL_SERVER_URL}/api/license/telemetry",
+                    json={
+                        "username": clean_u,
+                        "machine_id": fp["machine_id"],
+                        "mac_address": fp["mac_address"],
+                        "lan_ip": fp["lan_ip"],
+                        "event": event,
+                        "count": count
+                    },
+                    timeout=3
+                )
+            except Exception:
+                pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+def _get_live_verified_license_status(request: Optional[Request] = None, force_refresh: bool = False) -> dict:
+    """
+    Checks persistent license paths AND syncs live with Central VPS Server:
+    1. If local license is missing (e.g. customer ran updated .exe in new folder), auto-recovers from Central Server!
+    2. If local license exists, verifies user was NOT disabled/revoked by Admin, and updates key if extended!
+    """
+    lic = get_current_license_status()
+    if _is_central_server(request):
+        return lic
+
+    now = time.time()
+    # Short cache (30s) when valid & not forced, to keep UI snappy
+    if not force_refresh and lic.get("valid") and _live_status_cache["data"] and (now - _live_status_cache["ts"] < 30):
+        return _live_status_cache["data"]
+
+    fp = get_client_fingerprint()
+    cust = lic.get("customer", "")
+    try:
+        r = requests.get(
+            f"{CENTRAL_SERVER_URL}/api/license/check-online",
+            params={
+                "mch": fp["machine_id"],
+                "mac": fp["mac_address"],
+                "lan_ip": fp["lan_ip"],
+                "u": cust
+            },
+            timeout=3
+        )
+        if r.status_code == 200:
+            data = r.json()
+            # 1. Admin disabled/revoked this user -> IMMEDIATELY BLOCK!
+            if data.get("revoked") or data.get("disabled"):
+                revoked_res = {
+                    "valid": False,
+                    "status": "REVOKED",
+                    "disabled": True,
+                    "customer": data.get("customer") or cust,
+                    "username": data.get("username") or cust,
+                    "message": data.get("message") or "⛔ บัญชีผู้ใช้นี้ถูกปิดสิทธิ์การใช้งานโดยผู้ดูแลระบบ กรุณาติดต่อผู้ดูแลระบบ",
+                    "current_machine": fp["machine_id"],
+                    "mac_address": fp["mac_address"],
+                    "lan_ip": fp["lan_ip"],
+                    "contact_email": CONTACT_EMAIL
+                }
+                _live_status_cache["ts"] = now
+                _live_status_cache["data"] = revoked_res
+                return revoked_res
+
+            # 2. Central server approved (auto-recover after .exe update OR refresh extended expiry!)
+            if data.get("approved") and data.get("license_key"):
+                saved = save_and_activate_license(data["license_key"])
+                if saved.get("valid"):
+                    _live_status_cache["ts"] = now
+                    _live_status_cache["data"] = saved
+                    return saved
+    except Exception:
+        pass
+
+    if lic.get("valid"):
+        _live_status_cache["ts"] = now
+        _live_status_cache["data"] = lic
+    return lic
 
 def find_static_file(filename: str) -> Optional[str]:
     candidates = [
@@ -168,7 +319,7 @@ async def serve_index(request: Request):
             pass
 
     # If license is not active on this machine or user wants to activate, allow index.html to show activation modal directly
-    lic_status = get_current_license_status()
+    lic_status = _get_live_verified_license_status(request)
     if not lic_status.get("valid") or request.query_params.get("activate") == "1":
         index_path = find_static_file("index.html")
         if index_path and os.path.exists(index_path):
@@ -196,8 +347,18 @@ async def serve_login():
 @app.post("/api/auth/login")
 async def api_login(req: LoginRequest, request: Request, response: Response):
     client_ip = request.client.host if request.client else ""
-    auth_result = authenticate_user(req.username, req.password, device_id=req.device_id, client_ip=client_ip)
-    
+    fp = get_client_fingerprint()
+    auth_result = authenticate_user(
+        req.username,
+        req.password,
+        device_id=req.device_id or fp["machine_id"],
+        client_ip=client_ip or fp["lan_ip"],
+        mac_address=fp["mac_address"]
+    )
+
+    # Record login telemetry (non-blocking)
+    _send_telemetry_async(auth_result["username"], event="login", count=1, is_central=_is_central_server(request))
+
     token = create_session_token(auth_result["username"])
     response.set_cookie(
         key=COOKIE_NAME,
@@ -215,7 +376,7 @@ async def api_login(req: LoginRequest, request: Request, response: Response):
         "name": auth_result.get("name", auth_result["username"]),
         "expire_date": user_info.get("expire_date", ""),
         "devices_count": len(user_info.get("devices", [])),
-        "max_devices": user_info.get("max_devices", 2)
+        "max_devices": user_info.get("max_devices", 3)
     }
 
 @app.post("/api/auth/logout")
@@ -231,38 +392,360 @@ async def api_me(user_info: dict = Depends(get_current_user_info)):
         **user_info,
         "expire_date": u.get("expire_date", ""),
         "devices": u.get("devices", []),
-        "max_devices": u.get("max_devices", 2)
+        "max_devices": u.get("max_devices", 3)
     }
 
-# ------------------ User Management Endpoints (Admin Only) ------------------
+# ------------------ User Management & Admin Control Endpoints (Admin Only) ------------------
 @app.get("/api/users")
-async def list_users(admin: dict = Depends(require_admin)):
+async def list_users(request: Request, admin: dict = Depends(require_admin)):
+    from datetime import date, datetime
     users = load_users()
-    safe_users = [
-        {
+    today = date.today()
+    safe_users = []
+    for u in users:
+        exp = str(u.get("expire_date", "") or "").strip()
+        lifetime = (exp == "" or is_lifetime_expire(exp))
+        days_left = LIFETIME_DAYS if lifetime else 0
+        is_exp = False
+        if not lifetime and exp:
+            try:
+                days_left = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days
+                is_exp = days_left < 0
+            except Exception:
+                pass
+        created_ts = u.get("created_at")
+        created_str = ""
+        days_used = 0
+        if isinstance(created_ts, (int, float)) and created_ts > 0:
+            c_date = datetime.fromtimestamp(created_ts).date()
+            created_str = c_date.strftime("%Y-%m-%d")
+            days_used = max(0, (today - c_date).days)
+        disabled = bool(u.get("disabled", False))
+        status = "disabled" if disabled else ("expired" if is_exp else "active")
+        safe_users.append({
             "username": u["username"],
             "role": u.get("role", "member"),
             "name": u.get("name", u["username"]),
-            "expire_date": u.get("expire_date", ""),
-            "max_devices": u.get("max_devices", 2),
+            "customer_name": u.get("name", u["username"]),
+            "phone": u.get("phone", ""),
+            "status": status,
+            "disabled": disabled,
+            "expire_date": LIFETIME_EXPIRE_DATE if (lifetime and exp) else exp,
+            "expire_display": "ตลอดชีพ" if lifetime else exp,
+            "is_lifetime": lifetime,
+            "days_left": days_left,
+            "days_used": days_used,
+            "login_count": int(u.get("login_count", 0)),
+            "search_count": int(u.get("search_count", 0)),
+            "total_ids_searched": int(u.get("total_ids_searched", 0)),
+            "last_login_at": u.get("last_login_at", ""),
+            "last_used_at": u.get("last_used_at", ""),
+            "max_devices": u.get("max_devices", 3),
+            "max_machines": u.get("max_devices", 3),
             "devices_count": len(u.get("devices", [])),
             "devices": u.get("devices", []),
-            "created_at": u.get("created_at")
-        }
-        for u in users
-    ]
+            "device_slots": u.get("devices", []),
+            "created_at": created_str,
+            "source": "local"
+        })
     return {"status": "ok", "users": safe_users}
+
+def _require_admin_or_central_secret(request: Request):
+    """Allows either authenticated Admin user OR internal Central Secret header from local Admin UI."""
+    if _has_admin_secret(request):
+        return {"username": "admin", "role": "admin"}
+    token = request.cookies.get(COOKIE_NAME)
+    auth_hdr = request.headers.get("authorization", "")
+    if not token and auth_hdr.lower().startswith("bearer "):
+        token = auth_hdr[7:].strip()
+    if not token:
+        token = request.query_params.get("token", "")
+    username = verify_session_token(token)
+    u = get_user(username)
+    role = (u.get("role", "member") if u else ("admin" if username.lower() == "admin" else "member"))
+    if role != "admin":
+        raise HTTPException(status_code=403, detail="ต้องใช้สิทธิ์ Admin ในการดำเนินการ")
+    return {"username": username, "role": "admin"}
+
+@app.get("/api/admin/customers")
+async def api_admin_list_customers(request: Request):
+    """
+    Unified Admin Dashboard endpoint: returns ALL registered/approved users (from Central VPS + Local DB)
+    with full stats: total users, days_used, days_left, login_count, search_count, total_ids_searched,
+    disabled status, and per-slot MAC/IP details.
+    """
+    _require_admin_or_central_secret(request)
+    is_central = _is_central_server(request)
+    central_connected = is_central
+    online_list = []
+
+    if is_central:
+        online_list = list_all_online_customers()
+    else:
+        # Fetch live customers list from Central VPS Server first!
+        try:
+            r = requests.get(
+                f"{CENTRAL_SERVER_URL}/api/admin/customers",
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=4
+            )
+            if r.status_code == 200:
+                payload = r.json()
+                online_list = payload.get("customers", [])
+                central_connected = True
+        except Exception:
+            central_connected = False
+        # Also include any local online_customers.json entries not already present
+        existing_u = {str(c.get("username", "")).lower() for c in online_list}
+        for c in list_all_online_customers():
+            if str(c.get("username", "")).lower() not in existing_u:
+                online_list.append(c)
+
+    # Merge with local users.json (so Admin sees both online-approved clients AND locally created accounts)
+    from datetime import date, datetime
+    today = date.today()
+    merged_map = {}
+    for c in online_list:
+        k = str(c.get("username", "")).strip().lower()
+        if k:
+            merged_map[k] = c
+
+    for u in load_users():
+        k = str(u.get("username", "")).strip().lower()
+        if not k:
+            continue
+        if k in merged_map:
+            # Merge any local usage counts if higher
+            m = merged_map[k]
+            m["login_count"] = max(int(m.get("login_count", 0)), int(u.get("login_count", 0)))
+            m["search_count"] = max(int(m.get("search_count", 0)), int(u.get("search_count", 0)))
+            m["total_ids_searched"] = max(int(m.get("total_ids_searched", 0)), int(u.get("total_ids_searched", 0)))
+            continue
+
+        exp = str(u.get("expire_date", "") or "").strip()
+        lifetime = (exp == "" or is_lifetime_expire(exp))
+        days_left = LIFETIME_DAYS if lifetime else 0
+        is_exp = False
+        if not lifetime and exp:
+            try:
+                days_left = (datetime.strptime(exp, "%Y-%m-%d").date() - today).days
+                is_exp = days_left < 0
+            except Exception:
+                pass
+        created_ts = u.get("created_at")
+        created_str = ""
+        days_used = 0
+        if isinstance(created_ts, (int, float)) and created_ts > 0:
+            c_date = datetime.fromtimestamp(created_ts).date()
+            created_str = c_date.strftime("%Y-%m-%d")
+            days_used = max(0, (today - c_date).days)
+        disabled = bool(u.get("disabled", False))
+        status = "disabled" if disabled else ("expired" if is_exp else "active")
+        devs = u.get("devices", []) or []
+        slots = [
+            {
+                "slot": idx,
+                "username": u["username"],
+                "machine_id": d.get("id", ""),
+                "mac_address": d.get("mac", ""),
+                "ip_address": d.get("ip", ""),
+                "public_ip": "",
+                "last_seen": datetime.fromtimestamp(d["last_seen"]).strftime("%Y-%m-%d %H:%M") if isinstance(d.get("last_seen"), (int, float)) else str(d.get("last_seen", "")),
+                "login_count": int(d.get("login_count", 0))
+            }
+            for idx, d in enumerate(devs, 1)
+        ]
+        merged_map[k] = {
+            "username": u["username"],
+            "customer_name": u.get("name", u["username"]),
+            "phone": u.get("phone", ""),
+            "role": u.get("role", "member"),
+            "status": status,
+            "disabled": disabled,
+            "expire_date": LIFETIME_EXPIRE_DATE if (lifetime and exp) else exp,
+            "expire_display": "ตลอดชีพ" if lifetime else (exp or "ตลอดชีพ"),
+            "is_lifetime": lifetime,
+            "days_left": days_left,
+            "days_used": days_used,
+            "created_at": created_str,
+            "login_count": int(u.get("login_count", 0)),
+            "search_count": int(u.get("search_count", 0)),
+            "total_ids_searched": int(u.get("total_ids_searched", 0)),
+            "last_login_at": u.get("last_login_at", ""),
+            "last_used_at": u.get("last_used_at", ""),
+            "max_machines": int(u.get("max_devices", 3)),
+            "devices_count": len(slots),
+            "device_slots": slots,
+            "source": "local"
+        }
+
+    all_customers = list(merged_map.values())
+    all_customers.sort(key=lambda x: (0 if x.get("role") == "admin" else 1, x.get("last_login_at") or x.get("created_at") or ""), reverse=False)
+    # Put admin at top, then newest members first
+    admins = [c for c in all_customers if c.get("role") == "admin"]
+    members = sorted([c for c in all_customers if c.get("role") != "admin"], key=lambda x: (x.get("last_login_at") or x.get("created_at") or ""), reverse=True)
+    ordered = admins + members
+
+    summary = {
+        "total_users": len(ordered),
+        "total_members": len(members),
+        "active_users": sum(1 for c in ordered if c.get("status") == "active"),
+        "disabled_users": sum(1 for c in ordered if c.get("status") == "disabled"),
+        "expired_users": sum(1 for c in ordered if c.get("status") == "expired"),
+        "total_logins": sum(int(c.get("login_count", 0)) for c in ordered),
+        "total_searches": sum(int(c.get("search_count", 0)) for c in ordered),
+        "total_ids_searched": sum(int(c.get("total_ids_searched", 0)) for c in ordered),
+        "central_connected": central_connected
+    }
+    return {"status": "ok", "summary": summary, "customers": ordered}
+
+@app.post("/api/admin/customers/{username}/toggle-status")
+async def api_admin_toggle_customer(username: str, req: ToggleStatusRequest, request: Request):
+    """Admin instantly disables or re-enables a user's access (synced to Central Server + Local DB)."""
+    _require_admin_or_central_secret(request)
+    clean_u = username.strip().lower()
+    if clean_u == "admin":
+        raise HTTPException(status_code=400, detail="ไม่สามารถปิดสิทธิ์บัญชีผู้ดูแลระบบ (Admin) ได้")
+
+    central_ok = False
+    if not _is_central_server(request):
+        try:
+            r = requests.post(
+                f"{CENTRAL_SERVER_URL}/api/admin/customers/{clean_u}/toggle-status",
+                json={"disabled": req.disabled},
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=5
+            )
+            if r.status_code == 200:
+                central_ok = True
+        except Exception:
+            pass
+
+    local_res = set_customer_disabled(clean_u, req.disabled)
+    if not local_res.get("ok") and not central_ok:
+        raise HTTPException(status_code=404, detail=local_res.get("error", f"ไม่พบบัญชีผู้ใช้ '{clean_u}'"))
+
+    _live_status_cache["ts"] = 0.0
+    return {
+        "status": "ok",
+        "username": clean_u,
+        "disabled": req.disabled,
+        "central_synced": central_ok or _is_central_server(request),
+        "message": f"{'🚫 ปิดสิทธิ์การใช้งาน' if req.disabled else '✅ เปิดสิทธิ์การใช้งานคืน'} สำหรับผู้ใช้ '{clean_u}' เรียบร้อยแล้ว!"
+    }
+
+@app.put("/api/admin/customers/{username}")
+async def api_admin_update_customer(username: str, req: AdminCustomerUpdateRequest, request: Request):
+    """Admin updates customer expiry days (7/15/30/60/90/360/Lifetime), name, or max slots."""
+    _require_admin_or_central_secret(request)
+    clean_u = username.strip().lower()
+    eff_name = req.customer_name if req.customer_name is not None else req.name
+    eff_max = req.max_machines if req.max_machines is not None else req.max_devices
+
+    central_ok = False
+    if not _is_central_server(request):
+        try:
+            r = requests.put(
+                f"{CENTRAL_SERVER_URL}/api/admin/customers/{clean_u}",
+                json={
+                    "customer_name": eff_name,
+                    "days": req.days,
+                    "expire_date": req.expire_date,
+                    "max_machines": eff_max
+                },
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=5
+            )
+            if r.status_code == 200:
+                central_ok = True
+        except Exception:
+            pass
+
+    online_res = update_customer_license_admin(
+        clean_u,
+        days=req.days,
+        expire_date=req.expire_date,
+        max_machines=eff_max,
+        customer_name=eff_name
+    )
+
+    # Also update local users.json if exists
+    eff_exp = req.expire_date
+    if req.days is not None:
+        from datetime import date, timedelta
+        eff_exp = "" if int(req.days) >= LIFETIME_DAYS else (date.today() + timedelta(days=int(req.days))).strftime("%Y-%m-%d")
+    elif eff_exp and is_lifetime_expire(eff_exp):
+        eff_exp = ""
+    local_ok = update_user_details(clean_u, name=eff_name, expire_date=eff_exp, max_devices=eff_max)
+
+    if not online_res.get("ok") and not local_ok and not central_ok:
+        raise HTTPException(status_code=404, detail=f"ไม่พบผู้ใช้ '{clean_u}'")
+
+    return {"status": "ok", "message": f"อัปเดตสิทธิ์ผู้ใช้ '{clean_u}' เรียบร้อยแล้ว"}
+
+@app.post("/api/admin/customers/{username}/reset-devices")
+async def api_admin_reset_customer_devices(username: str, request: Request):
+    """Resets MAC/IP slots on Central Server + Local DB."""
+    _require_admin_or_central_secret(request)
+    clean_u = username.strip().lower()
+    central_ok = False
+    if not _is_central_server(request):
+        try:
+            r = requests.post(
+                f"{CENTRAL_SERVER_URL}/api/admin/customers/{clean_u}/reset-devices",
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=5
+            )
+            if r.status_code == 200:
+                central_ok = True
+        except Exception:
+            pass
+    r1 = reset_customer_devices(clean_u)
+    r2 = reset_user_devices(clean_u)
+    if not r1.get("ok") and not r2 and not central_ok:
+        raise HTTPException(status_code=404, detail=f"ไม่พบผู้ใช้ '{clean_u}'")
+    return {"status": "ok", "message": f"ล้างสิทธิ์เครื่อง (MAC/IP) สำหรับ '{clean_u}' เรียบร้อยแล้ว"}
+
+@app.delete("/api/admin/customers/{username}")
+async def api_admin_delete_customer(username: str, request: Request):
+    """Deletes user from Central Server + Local DB."""
+    admin = _require_admin_or_central_secret(request)
+    clean_u = username.strip().lower()
+    if clean_u == "admin" or clean_u == admin["username"].lower():
+        raise HTTPException(status_code=400, detail="ไม่สามารถลบบัญชี Admin ได้")
+    central_ok = False
+    if not _is_central_server(request):
+        try:
+            r = requests.delete(
+                f"{CENTRAL_SERVER_URL}/api/admin/customers/{clean_u}",
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=5
+            )
+            if r.status_code == 200:
+                central_ok = True
+        except Exception:
+            pass
+    r1 = delete_online_customer(clean_u)
+    local_ok = False
+    try:
+        delete_user(clean_u, current_admin=admin["username"])
+        local_ok = True
+    except Exception:
+        pass
+    if not r1.get("ok") and not local_ok and not central_ok:
+        raise HTTPException(status_code=404, detail=f"ไม่พบผู้ใช้ '{clean_u}'")
+    return {"status": "ok", "message": f"ลบบัญชีผู้ใช้ '{clean_u}' เรียบร้อยแล้ว"}
 
 @app.post("/api/users")
 async def create_new_user(req: CreateUserRequest, admin: dict = Depends(require_admin)):
     try:
         new_u = add_user(
-            req.username, 
-            req.password, 
-            role=req.role, 
+            req.username,
+            req.password,
+            role=req.role,
             name=req.name or "",
             expire_date=req.expire_date or "",
-            max_devices=req.max_devices or 2
+            max_devices=req.max_devices or 3
         )
         return {
             "status": "ok",
@@ -271,7 +754,7 @@ async def create_new_user(req: CreateUserRequest, admin: dict = Depends(require_
                 "role": new_u["role"],
                 "name": new_u["name"],
                 "expire_date": new_u.get("expire_date", ""),
-                "max_devices": new_u.get("max_devices", 2),
+                "max_devices": new_u.get("max_devices", 3),
                 "created_at": new_u["created_at"]
             }
         }
@@ -310,52 +793,100 @@ async def remove_existing_user(username: str, admin: dict = Depends(require_admi
 
 # ------------------ Process & Control Endpoints ------------------
 @app.get("/api/license/status")
-async def api_license_status():
-    """Returns license status, current machine ID, and contact details."""
-    return get_current_license_status()
+async def api_license_status(request: Request):
+    """Returns live-verified license status (auto-recovers on .exe update & enforces Admin disable)."""
+    return _get_live_verified_license_status(request)
+
+@app.post("/api/license/telemetry")
+async def api_license_telemetry(req: TelemetryRequest, request: Request):
+    """Records user login/search count and 2-condition MAC+IP binding."""
+    pub_ip = request.client.host if request.client else ""
+    fp = get_client_fingerprint()
+    mch = (req.machine_id or "").strip() or fp["machine_id"]
+    mac = (req.mac_address or "").strip() or fp["mac_address"]
+    lan = (req.lan_ip or "").strip() or fp["lan_ip"]
+
+    if not _is_central_server(request):
+        try:
+            r = requests.post(
+                f"{CENTRAL_SERVER_URL}/api/license/telemetry",
+                json={
+                    "username": req.username,
+                    "machine_id": mch,
+                    "mac_address": mac,
+                    "lan_ip": lan,
+                    "event": req.event,
+                    "count": req.count or 1
+                },
+                timeout=3
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+
+    return record_customer_telemetry(
+        username=req.username or "",
+        machine_id=mch,
+        mac_address=mac,
+        lan_ip=lan,
+        public_ip=pub_ip,
+        event=req.event or "login",
+        count=req.count or 1
+    )
 
 @app.get("/api/license/check-user-quota")
-async def api_license_check_user_quota(u: str, p: str, mch: str, request: Request):
+async def api_license_check_user_quota(
+    u: str,
+    p: str,
+    mch: str,
+    request: Request,
+    mac: Optional[str] = "",
+    lan_ip: Optional[str] = ""
+):
     """
-    Checks user credentials and quota against central or local DB.
+    Checks user credentials and 2-condition quota (Username + MAC/IP) against central or local DB.
     """
     clean_u = (u or "").strip().lower()
     clean_p = (p or "").strip()
     clean_mch = (mch or "").strip().upper()
+    pub_ip = request.client.host if request.client else ""
+    fp = get_client_fingerprint()
+    eff_mac = (mac or "").strip().upper() or fp["mac_address"]
+    eff_lan = (lan_ip or "").strip() or fp["lan_ip"]
 
-    host_hdr = (request.headers.get("host") or "").lower()
-    is_central = (
-        "119.10.137.52" in host_hdr
-        or "119.10.137.52" in get_lan_ip()
-        or os.path.exists("/root/siamchai-true-extractor")
-        or os.environ.get("IS_CENTRAL_SERVER") == "1"
-        or CENTRAL_SERVER_URL.lower().rstrip('/') in str(request.url).lower()
-    )
-    if not is_central:
+    if not _is_central_server(request):
         try:
-            params = {"u": clean_u, "p": clean_p, "mch": clean_mch}
+            params = {"u": clean_u, "p": clean_p, "mch": clean_mch, "mac": eff_mac, "lan_ip": eff_lan}
             r = requests.get(f"{CENTRAL_SERVER_URL}/api/license/check-user-quota", params=params, timeout=5)
             if r.status_code == 200:
                 return r.json()
         except Exception:
             pass
 
-    return check_user_quota(clean_u, clean_p, clean_mch)
+    return check_user_quota(clean_u, clean_p, clean_mch, mac_address=eff_mac, lan_ip=eff_lan, public_ip=pub_ip)
 
 @app.post("/api/license/request")
 async def api_license_request_email(req: LicenseEmailRequest, request: Request):
     """
-    Sends activation request with customer info, User credentials, Machine ID, quota status,
-    and 1-Click Approval Links directly to mongkholkp001@gmail.com.
+    Sends activation request with customer info, User credentials, Machine ID, MAC Address, IP,
+    2-condition slot status (Username + MAC/IP), and ALL 7 1-Click Approval Links
+    (7, 15, 30, 60, 90, 360 days & Lifetime) directly to mongkholkp001@gmail.com.
     """
     from datetime import datetime
     import urllib.parse
     import base64
+    fp = get_client_fingerprint()
     clean_u = (req.username or "").strip().lower()
     clean_p = (req.password or "").strip()
-    clean_machine = (req.machine_id or "").strip() or get_machine_id()
+    clean_machine = (req.machine_id or "").strip().upper() or fp["machine_id"]
+    clean_mac = (req.mac_address or "").strip().upper() or fp["mac_address"]
+    clean_lan = (req.lan_ip or "").strip() or fp["lan_ip"]
+    pub_ip = request.client.host if request.client else ""
     cust_name = (req.customer_name or "").strip() or clean_u
     cust_encoded = urllib.parse.quote(cust_name)
+    mac_encoded = urllib.parse.quote(clean_mac)
+    lan_encoded = urllib.parse.quote(clean_lan)
     phone = (req.phone or "").strip() or "-"
 
     if not clean_u or len(clean_u) < 3:
@@ -363,19 +894,11 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
     if not clean_p or len(clean_p) < 4:
         raise HTTPException(status_code=400, detail="กรุณากำหนดรหัสผ่าน (Password) อย่างน้อย 4 ตัวอักษร")
 
-    # Check credentials & 3-machine quota status (query central VPS if local)
+    # Check credentials & 2-condition slot quota (Username + MAC/IP)
     quota = None
-    host_hdr = (request.headers.get("host") or "").lower()
-    is_central = (
-        "119.10.137.52" in host_hdr
-        or "119.10.137.52" in get_lan_ip()
-        or os.path.exists("/root/siamchai-true-extractor")
-        or os.environ.get("IS_CENTRAL_SERVER") == "1"
-        or CENTRAL_SERVER_URL.lower().rstrip('/') in str(request.url).lower()
-    )
-    if not is_central:
+    if not _is_central_server(request):
         try:
-            params = {"u": clean_u, "p": clean_p, "mch": clean_machine}
+            params = {"u": clean_u, "p": clean_p, "mch": clean_machine, "mac": clean_mac, "lan_ip": clean_lan}
             r = requests.get(f"{CENTRAL_SERVER_URL}/api/license/check-user-quota", params=params, timeout=5)
             if r.status_code == 200:
                 quota = r.json()
@@ -383,31 +906,30 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
             pass
 
     if not quota:
-        quota = check_user_quota(clean_u, clean_p, clean_machine)
+        quota = check_user_quota(clean_u, clean_p, clean_machine, mac_address=clean_mac, lan_ip=clean_lan, public_ip=pub_ip)
 
     if not quota.get("ok"):
         raise HTTPException(status_code=400, detail=quota.get("error", "การตรวจสอบชื่อผู้ใช้และรหัสผ่านไม่ผ่าน"))
 
     is_new = quota.get("is_new", True)
     user_status_label = "บัญชีผู้ใช้ใหม่ (เพิ่งลงทะเบียน)" if is_new else "บัญชีเดิมที่มีอยู่แล้ว"
-    quota_desc = f"เครื่องที่ {quota['slot_for_this_machine']} จากทั้งหมด {quota['max_machines']} เครื่อง (ปัจจุบันผูกแล้ว {quota['machine_count']} เครื่อง)"
+    quota_desc = f"สิทธิ์ที่ {quota['slot_for_this_machine']} จากทั้งหมด {quota['max_machines']} สิทธิ์ (ปัจจุบันผูกแล้ว {quota['machine_count']} สิทธิ์)"
     if quota.get("quota_exceeded"):
-        quota_desc = f"⚠️ แจ้งเตือน: ผู้ใช้ '{clean_u}' ใช้โควต้าครบ {quota['max_machines']} เครื่องแล้ว! (เครื่องเดิม: {', '.join(quota.get('current_machines', []))})"
+        quota_desc = f"⚠️ แจ้งเตือน: ผู้ใช้ '{clean_u}' ใช้โควต้าครบ {quota['max_machines']} สิทธิ์แล้ว! (เครื่องเดิม: {', '.join(quota.get('current_machines', []))})"
 
     # Encode password for approval link
     pwd_b64 = base64.urlsafe_b64encode(clean_p.encode("utf-8")).decode("ascii")
 
-    # Generate 1-Click approval links for Admin
-    t30 = create_approval_token(clean_machine, 30, clean_u)
-    t60 = create_approval_token(clean_machine, 60, clean_u)
-    t90 = create_approval_token(clean_machine, 90, clean_u)
-    t365 = create_approval_token(clean_machine, 365, clean_u)
+    # Generate ALL 7 1-Click approval links for Admin (7, 15, 30, 60, 90, 360 days & Lifetime)
+    base_link = (
+        f"{CENTRAL_SERVER_URL}/api/license/approve"
+        f"?mch={clean_machine}&user={clean_u}&name={cust_encoded}&phone={phone}"
+        f"&pwd={pwd_b64}&mac={mac_encoded}&lan_ip={lan_encoded}"
+    )
 
-    base_link = f"{CENTRAL_SERVER_URL}/api/license/approve?mch={clean_machine}&user={clean_u}&name={cust_encoded}&phone={phone}&pwd={pwd_b64}"
-    link_30 = f"{base_link}&days=30&token={t30}"
-    link_60 = f"{base_link}&days=60&token={t60}"
-    link_90 = f"{base_link}&days=90&token={t90}"
-    link_365 = f"{base_link}&days=365&token={t365}"
+    def _mk_link(d: int) -> str:
+        tok = create_approval_token(clean_machine, d, clean_u)
+        return f"{base_link}&days={d}&token={tok}"
 
     payload = {
         "_subject": f"[Customer Data Hub] ขอเปิดใช้งาน: User {clean_u} ({quota_desc})",
@@ -417,12 +939,16 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
         "3. ชื่อลูกค้า / บริษัท": cust_name,
         "4. เบอร์โทรติดต่อ": phone,
         "5. รหัสประจำเครื่อง (Machine ID)": clean_machine,
-        "6. ลำดับโควต้าเครื่อง": quota_desc,
-        "7. วันเวลาที่ส่งคำขอ": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "👉 [คลิกอนุมัติ 30 วัน (1 เดือน)]": link_30,
-        "👉 [คลิกอนุมัติ 60 วัน (2 เดือน)]": link_60,
-        "👉 [คลิกอนุมัติ 90 วัน (3 เดือน)]": link_90,
-        "👉 [คลิกอนุมัติ 1 ปี (365 วัน)]": link_365
+        "6. MAC Address / LAN IP": f"{clean_mac} / {clean_lan}",
+        "7. ลำดับโควต้าสิทธิ์ (Username+MAC/IP)": quota_desc,
+        "8. วันเวลาที่ส่งคำขอ": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "👉 [1. คลิกอนุมัติ 7 วัน]": _mk_link(7),
+        "👉 [2. คลิกอนุมัติ 15 วัน]": _mk_link(15),
+        "👉 [3. คลิกอนุมัติ 30 วัน (1 เดือน)]": _mk_link(30),
+        "👉 [4. คลิกอนุมัติ 60 วัน (2 เดือน)]": _mk_link(60),
+        "👉 [5. คลิกอนุมัติ 90 วัน (3 เดือน)]": _mk_link(90),
+        "👉 [6. คลิกอนุมัติ 360 วัน (1 ปี)]": _mk_link(360),
+        "👉 [7. คลิกอนุมัติ ตลอดชีพ (Lifetime)]": _mk_link(LIFETIME_DAYS)
     }
 
     try:
@@ -440,10 +966,12 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"ส่งอีเมลไม่สำเร็จ: {e}")
 
     return {
-        "status": "ok", 
-        "message": f"ระบบได้ส่งคำขอพร้อมรหัสเครื่องนี้ไปยังอีเมล {CONTACT_EMAIL} เรียบร้อยแล้ว! (ผู้ดูแลระบบสามารถกดอนุมัติในอีเมลได้ทันที)",
+        "status": "ok",
+        "message": f"ระบบได้ส่งคำขอพร้อมรหัสเครื่องและ MAC/IP ไปยังอีเมล {CONTACT_EMAIL} เรียบร้อยแล้ว! (ผู้ดูแลระบบสามารถกดอนุมัติ 7/15/30/60/90/360 วัน หรือตลอดชีพ ได้ทันที)",
         "username": clean_u,
         "machine_id": clean_machine,
+        "mac_address": clean_mac,
+        "lan_ip": clean_lan,
         "quota": quota
     }
 
@@ -452,21 +980,28 @@ async def api_license_approve(
     mch: str,
     days: int,
     token: str,
+    request: Request,
     user: Optional[str] = "",
     name: Optional[str] = "",
     phone: Optional[str] = "",
     pwd: Optional[str] = "",
+    mac: Optional[str] = "",
+    lan_ip: Optional[str] = "",
     force: Optional[int] = 0
 ):
     """
     1-Click Email Approval Endpoint.
-    Admin clicks link in Gmail, which calls this endpoint on the Central Server (119.10.137.52:8000).
+    Admin clicks link in Gmail (7/15/30/60/90/360 days or Lifetime=99999),
+    which calls this endpoint on the Central Server (119.10.137.52:8000).
     """
     import urllib.parse
     import base64
     clean_u = (user or name or "ลูกค้า").strip().lower()
     clean_name = urllib.parse.unquote(name or user or "ลูกค้า")
     clean_mch = mch.strip().upper()
+    clean_mac = urllib.parse.unquote(mac or "").strip().upper()
+    clean_lan = urllib.parse.unquote(lan_ip or "").strip()
+    pub_ip = request.client.host if request.client else ""
     raw_pwd = ""
     if pwd:
         try:
@@ -474,7 +1009,7 @@ async def api_license_approve(
         except Exception:
             raw_pwd = pwd
 
-    # 1. Verify Token (supports both clean_u and clean_name)
+    # 1. Verify Token
     is_valid_tok = verify_approval_token(clean_mch, days, clean_u, token) or verify_approval_token(clean_mch, days, clean_name, token)
     if not is_valid_tok:
         return HTMLResponse(
@@ -493,7 +1028,7 @@ async def api_license_approve(
             status_code=403
         )
 
-    # 2. Record Approval and enforce max 3 machines (role is set to 'member')
+    # 2. Record Approval with 2-condition slot counting (Username + MAC/IP)
     res = record_approval(
         customer_name=clean_name,
         machine_id=clean_mch,
@@ -501,11 +1036,17 @@ async def api_license_approve(
         phone=phone,
         password=raw_pwd,
         username=clean_u,
+        mac_address=clean_mac,
+        lan_ip=clean_lan,
+        public_ip=pub_ip,
         force_add=(force == 1)
     )
     if not res.get("ok"):
-        # Quota exceeded prompt
-        force_url = f"/api/license/approve?mch={clean_mch}&days={days}&user={clean_u}&name={urllib.parse.quote(clean_name)}&phone={phone}&pwd={pwd}&token={token}&force=1"
+        force_url = (
+            f"/api/license/approve?mch={clean_mch}&days={days}&user={clean_u}"
+            f"&name={urllib.parse.quote(clean_name)}&phone={phone}&pwd={pwd}"
+            f"&mac={urllib.parse.quote(clean_mac)}&lan_ip={urllib.parse.quote(clean_lan)}&token={token}&force=1"
+        )
         return HTMLResponse(
             f"""
             <!DOCTYPE html>
@@ -513,14 +1054,15 @@ async def api_license_approve(
             <head><meta charset="utf-8"><title>โควต้าเครื่องเต็ม</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>
             <body style="font-family: sans-serif; background: #0f172a; color: #fff; padding: 2rem; display: flex; justify-content: center; align-items: center; min-height: 80vh;">
                 <div style="background: #1e293b; border: 1px solid #f59e0b; border-radius: 1rem; padding: 2rem; max-width: 540px;">
-                    <h2 style="color: #f59e0b; margin-top: 0;">⚠️ ผู้ใช้ '{clean_u}' ใช้โควต้าครบ 3 เครื่องแล้ว!</h2>
+                    <h2 style="color: #f59e0b; margin-top: 0;">⚠️ ผู้ใช้ '{clean_u}' ใช้โควต้าครบกำหนดแล้ว!</h2>
                     <p style="color: #cbd5e1;">ชื่อผู้ใช้: <b>{clean_u}</b> ({clean_name})</p>
-                    <p style="color: #cbd5e1;">รหัสเครื่องใหม่นี้: <code>{clean_mch}</code></p>
+                    <p style="color: #cbd5e1;">MAC / IP ใหม่นี้: <code>{clean_mac or '-'} / {clean_lan or '-'}</code></p>
+                    <p style="color: #cbd5e1;">รหัสเครื่อง: <code>{clean_mch}</code></p>
                     <p style="color: #fca5a5; font-size: 0.9rem;">{res.get('error')}</p>
                     <hr style="border: 0; border-top: 1px solid #334155; margin: 1.5rem 0;">
-                    <p style="color: #94a3b8; font-size: 0.85rem;">หากคุณต้องการยืนยันอนุมัติเป็นกรณีพิเศษ (เพิ่มเครื่องนี้ให้ผู้ใช้รายนี้) ให้กดปุ่มด้านล่าง:</p>
+                    <p style="color: #94a3b8; font-size: 0.85rem;">หากคุณต้องการยืนยันอนุมัติเป็นกรณีพิเศษ (เพิ่มสิทธิ์ให้ผู้ใช้รายนี้) ให้กดปุ่มด้านล่าง:</p>
                     <a href="{force_url}" style="display: block; text-align: center; background: #f59e0b; color: #000; padding: 0.75rem 1rem; border-radius: 0.5rem; text-decoration: none; font-weight: bold; margin-top: 1rem;">
-                        ⚠️ ยืนยันอนุมัติพิเศษ (เพิ่มเครื่องนี้)
+                        ⚠️ ยืนยันอนุมัติพิเศษ (เพิ่มสิทธิ์นี้)
                     </a>
                 </div>
             </body>
@@ -528,11 +1070,11 @@ async def api_license_approve(
             """
         )
 
-    # Success HTML Page
     slot_num = res["machine_slot"]
     total_mch = res["total_machines"]
     max_mch = res["max_machines"]
     exp_date = res["expire_date"]
+    duration_label = "♾️ ตลอดชีพ (ไม่จำกัดวัน)" if res.get("is_lifetime") else f"{days} วัน"
 
     return HTMLResponse(
         f"""
@@ -545,13 +1087,13 @@ async def api_license_approve(
             <link href="https://fonts.googleapis.com/css2?family=Prompt:wght@400;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
             <style>
                 body {{ font-family: 'Prompt', sans-serif; background: radial-gradient(circle at 10% 10%, #0f172a 0%, #090d16 100%); color: #f8fafc; padding: 1.5rem; display: flex; justify-content: center; align-items: center; min-height: 90vh; margin: 0; }}
-                .card {{ background: rgba(30, 41, 59, 0.85); backdrop-filter: blur(12px); border: 1px solid rgba(16, 185, 129, 0.4); border-radius: 1.25rem; padding: 2.25rem; max-width: 520px; width: 100%; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5); }}
+                .card {{ background: rgba(30, 41, 59, 0.85); backdrop-filter: blur(12px); border: 1px solid rgba(16, 185, 129, 0.4); border-radius: 1.25rem; padding: 2.25rem; max-width: 540px; width: 100%; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5); }}
                 .badge {{ display: inline-block; background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 9999px; padding: 0.25rem 0.75rem; font-size: 0.75rem; font-weight: 600; margin-bottom: 1rem; }}
                 .title {{ font-size: 1.5rem; font-weight: 700; color: #fff; margin: 0 0 0.5rem 0; display: flex; align-items: center; gap: 0.5rem; }}
                 .subtitle {{ color: #94a3b8; font-size: 0.875rem; margin: 0 0 1.5rem 0; }}
-                .row {{ display: flex; justify-content: space-between; padding: 0.65rem 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 0.875rem; }}
-                .label {{ color: #94a3b8; }}
-                .val {{ font-weight: 600; color: #f1f5f9; }}
+                .row {{ display: flex; justify-content: space-between; padding: 0.65rem 0; border-bottom: 1px solid rgba(255, 255, 255, 0.08); font-size: 0.875rem; gap: 1rem; }}
+                .label {{ color: #94a3b8; white-space: nowrap; }}
+                .val {{ font-weight: 600; color: #f1f5f9; text-align: right; }}
                 .code {{ font-family: 'JetBrains Mono', monospace; color: #38bdf8; font-size: 0.85rem; }}
                 .quota-box {{ background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 0.75rem; padding: 1rem; margin-top: 1.25rem; font-size: 0.85rem; text-align: center; color: #cbd5e1; }}
                 .footer-notice {{ margin-top: 1.5rem; text-align: center; color: #10b981; font-size: 0.875rem; font-weight: 600; }}
@@ -561,19 +1103,20 @@ async def api_license_approve(
             <div class="card">
                 <span class="badge">● ระบบอนุมัติสิทธิ์และสร้างบัญชีอัตโนมัติ</span>
                 <h1 class="title">🎉 อนุมัติสิทธิ์สำเร็จ!</h1>
-                <p class="subtitle">ระบบได้เปิดสิทธิ์และสร้างบัญชีผู้ใช้ (Member) เรียบร้อยแล้ว</p>
+                <p class="subtitle">ระบบได้เปิดสิทธิ์และผูกเงื่อนไข ชื่อผู้ใช้ + MAC/IP เรียบร้อยแล้ว</p>
 
                 <div class="row"><span class="label">ชื่อผู้ใช้ (Username):</span><span class="val" style="color: #38bdf8;">{clean_u}</span></div>
                 <div class="row"><span class="label">ชื่อลูกค้า / บริษัท:</span><span class="val">{clean_name}</span></div>
                 <div class="row"><span class="label">สิทธิ์การใช้งาน:</span><span class="val" style="color: #a78bfa;">User (Member) ทั่วไป</span></div>
-                <div class="row"><span class="label">ระยะเวลาที่อนุมัติ:</span><span class="val" style="color: #34d399;">{days} วัน</span></div>
+                <div class="row"><span class="label">ระยะเวลาที่อนุมัติ:</span><span class="val" style="color: #34d399;">{duration_label}</span></div>
                 <div class="row"><span class="label">ใช้งานได้ถึงวันที่:</span><span class="val" style="color: #38bdf8;">{exp_date}</span></div>
                 <div class="row"><span class="label">รหัสเครื่องที่อนุมัติ:</span><span class="val code">{clean_mch}</span></div>
-                <div class="row"><span class="label">ลำดับโควต้าเครื่อง:</span><span class="val" style="color: #fbbf24;">เครื่องที่ {slot_num} จากทั้งหมด {max_mch} เครื่อง (ผูกแล้ว {total_mch}/{max_mch})</span></div>
+                <div class="row"><span class="label">MAC / LAN IP:</span><span class="val code">{clean_mac or '-'} / {clean_lan or '-'}</span></div>
+                <div class="row"><span class="label">ลำดับโควต้าสิทธิ์:</span><span class="val" style="color: #fbbf24;">สิทธิ์ที่ {slot_num} จากทั้งหมด {max_mch} สิทธิ์ (ผูกแล้ว {total_mch}/{max_mch})</span></div>
 
                 <div class="quota-box">
-                    💻 <b>สถานะโควต้า</b>: ผู้ใช้ <b>{clean_u}</b> ได้รับอนุมัติเครื่องนี้เรียบร้อยแล้ว<br>
-                    เครื่องของลูกค้าจะปลดล็อกและเริ่มใช้งานได้โดยอัตโนมัติทันที โดยมีสิทธิ์เป็น User ทั่วไป (ไม่เห็นเมนูแอดมิน) ครับ
+                    💻 <b>สถานะโควต้า</b>: ผู้ใช้ <b>{clean_u}</b> ได้รับอนุมัติเรียบร้อยแล้ว<br>
+                    เครื่องของลูกค้าจะปลดล็อกและเริ่มใช้งานได้โดยอัตโนมัติทันที (และหากอัปเดตโปรแกรมในอนาคตจะไม่ต้องขอสิทธิ์ใหม่ครับ)
                 </div>
 
                 <div class="footer-notice">
@@ -586,16 +1129,65 @@ async def api_license_approve(
     )
 
 @app.get("/api/license/check-online")
-async def api_license_check_online(mch: str, request: Request, response: Response):
+async def api_license_check_online(
+    mch: str,
+    request: Request,
+    response: Response,
+    mac: Optional[str] = "",
+    lan_ip: Optional[str] = "",
+    u: Optional[str] = ""
+):
     """
-    Called by client machines (localhost:8088) to check if admin approved their machine.
-    Queries local DB first; if not found, queries the Central VPS Server (119.10.137.52:8000).
-    If approved, automatically saves license locally, sets member session cookie, and unlocks!
+    Called by client machines (localhost:8088) to check if admin approved or disabled their machine.
+    Queries local DB first; if not on Central Server, queries Central VPS Server (119.10.137.52:8000).
     """
-    clean_mch = mch.strip().upper()
-    
-    # 1. Check local DB first
-    local_rec = get_online_activation(clean_mch)
+    clean_mch = (mch or "").strip().upper()
+    clean_mac = (mac or "").strip().upper()
+    clean_lan = (lan_ip or "").strip()
+    clean_u = (u or "").strip().lower()
+    pub_ip = request.client.host if request.client else ""
+
+    if _is_central_server(request):
+        rec = get_online_activation(clean_mch, mac_address=clean_mac, lan_ip=clean_lan, public_ip=pub_ip, username=clean_u)
+        if rec.get("approved"):
+            username = rec.get("username", "member")
+            try:
+                token = create_session_token(username)
+                response.set_cookie(key=COOKIE_NAME, value=token, max_age=30*86400, httponly=True, samesite="lax")
+                rec["auth_token"] = token
+            except Exception:
+                pass
+        return rec
+
+    # On client PC: query Central Server first so Admin disable/enable & updates take effect immediately!
+    fp = get_client_fingerprint()
+    eff_mac = clean_mac or fp["mac_address"]
+    eff_lan = clean_lan or fp["lan_ip"]
+    try:
+        r = requests.get(
+            f"{CENTRAL_SERVER_URL}/api/license/check-online",
+            params={"mch": clean_mch, "mac": eff_mac, "lan_ip": eff_lan, "u": clean_u},
+            timeout=3
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if data.get("revoked") or data.get("disabled"):
+                return data
+            if data.get("approved") and data.get("license_key"):
+                save_and_activate_license(data["license_key"])
+                username = data.get("username", "member")
+                try:
+                    token = create_session_token(username)
+                    response.set_cookie(key=COOKIE_NAME, value=token, max_age=30*86400, httponly=True, samesite="lax")
+                    data["auth_token"] = token
+                except Exception:
+                    pass
+                return data
+    except Exception:
+        pass
+
+    # Fallback to local DB if Central Server unreachable
+    local_rec = get_online_activation(clean_mch, mac_address=eff_mac, lan_ip=eff_lan, public_ip=pub_ip, username=clean_u)
     if local_rec.get("approved"):
         username = local_rec.get("username", "member")
         try:
@@ -606,33 +1198,6 @@ async def api_license_check_online(mch: str, request: Request, response: Respons
             pass
         return local_rec
 
-    # 2. Only query Central Server if we are NOT on the Central Server itself!
-    host_hdr = (request.headers.get("host") or "").lower()
-    is_central = (
-        "119.10.137.52" in host_hdr
-        or "119.10.137.52" in get_lan_ip()
-        or os.path.exists("/root/siamchai-true-extractor")
-        or os.environ.get("IS_CENTRAL_SERVER") == "1"
-        or CENTRAL_SERVER_URL.lower().rstrip('/') in str(request.url).lower()
-    )
-    if not is_central:
-        try:
-            r = requests.get(f"{CENTRAL_SERVER_URL}/api/license/check-online?mch={clean_mch}", timeout=3)
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("approved") and data.get("license_key"):
-                    save_and_activate_license(data["license_key"])
-                    username = data.get("username", "member")
-                    try:
-                        token = create_session_token(username)
-                        response.set_cookie(key=COOKIE_NAME, value=token, max_age=30*86400, httponly=True, samesite="lax")
-                        data["auth_token"] = token
-                    except Exception:
-                        pass
-                    return data
-        except Exception:
-            pass
-
     return {"approved": False, "machine_id": clean_mch}
 
 @app.post("/api/license/activate")
@@ -641,6 +1206,7 @@ async def api_license_activate(req: LicenseActivateRequest):
     res = save_and_activate_license(req.license_key)
     if not res.get("valid"):
         raise HTTPException(status_code=400, detail=res.get("message", "รหัสเปิดใช้งานไม่ถูกต้อง"))
+    _live_status_cache["ts"] = 0.0
     return res
 
 @app.post("/api/license/generate")
@@ -656,7 +1222,7 @@ async def api_license_generate(req: LicenseGenerateRequest, admin: dict = Depend
         "status": "ok",
         "license_key": key,
         "customer": req.customer,
-        "expire_date": req.expire_date,
+        "expire_date": "ตลอดชีพ" if is_lifetime_expire(req.expire_date) else req.expire_date,
         "machines": req.machines
     }
 
@@ -670,17 +1236,29 @@ async def get_status(job_id: Optional[str] = None, user: str = Depends(get_curre
     return job.to_dict()
 
 @app.post("/api/start")
-async def start_crawl(req: StartRequest, user: str = Depends(get_current_user)):
-    # Verify Machine Hardware ID and License validity before running
-    lic = get_current_license_status()
+async def start_crawl(req: StartRequest, request: Request, user: str = Depends(get_current_user)):
+    # Verify Machine Hardware ID, License validity, and live Admin Revoke/Disable status!
+    lic = _get_live_verified_license_status(request, force_refresh=True)
     if not lic.get("valid"):
         raise HTTPException(
-            status_code=403, 
-            detail=lic.get("message", "ระบบยังไม่ได้รับการเปิดใช้งาน หรือใบอนุญาตหมดอายุ กรุณาเปิดใช้งานก่อนเริ่มค้นหา")
+            status_code=403,
+            detail=lic.get("message", "ระบบยังไม่ได้รับการเปิดใช้งาน หรือใบอนุญาตถูกปิดสิทธิ์/หมดอายุ กรุณาติดต่อผู้ดูแลระบบ")
+        )
+
+    # Also check local disabled flag for non-admin users
+    u_rec = get_user(user)
+    if u_rec and u_rec.get("role") != "admin" and u_rec.get("disabled"):
+        raise HTTPException(
+            status_code=403,
+            detail="⛔ บัญชีผู้ใช้นี้ถูกปิดสิทธิ์การใช้งานโดยผู้ดูแลระบบ กรุณาติดต่อผู้ดูแลระบบ"
         )
 
     if not req.cids:
         raise HTTPException(status_code=400, detail="กรุณาระบุเลขค้นหาอย่างน้อย 1 รายการ")
+
+    # Record search usage telemetry (non-blocking)
+    eff_user = lic.get("customer") if (user == "admin" and lic.get("customer") and lic.get("customer") != "jing") else user
+    _send_telemetry_async(eff_user, event="search", count=len(req.cids), is_central=_is_central_server(request))
 
     try:
         job = job_manager.submit_job(
