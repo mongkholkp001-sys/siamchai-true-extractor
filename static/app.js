@@ -728,6 +728,113 @@ if (btnSettings) {
     } catch (err) {
       console.error(err);
     }
+    loadSmtpStatus();
+  });
+}
+
+async function loadSmtpStatus() {
+  const badge = document.getElementById('smtp-status-badge');
+  const emInp = document.getElementById('cfg-smtp-email');
+  if (!badge) return;
+  try {
+    const headers = {};
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    const r = await fetch('/api/admin/smtp-config', { headers, credentials: 'same-origin' });
+    if (r.ok) {
+      const d = await r.json();
+      if (emInp && d.email) emInp.value = d.email;
+      if (d.configured) {
+        badge.textContent = '✅ เปิดใช้ Gmail SMTP แล้ว (เข้า Inbox 1-2 วิ)';
+        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40';
+      } else {
+        badge.textContent = '⚠️ ยังไม่ได้ใส่ App Password (FormSubmit มักเข้าเมล์ขยะ)';
+        badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40';
+      }
+    }
+  } catch (_) {}
+}
+
+const btnSaveSmtp = document.getElementById('btn-save-smtp');
+if (btnSaveSmtp) {
+  btnSaveSmtp.addEventListener('click', async () => {
+    const em = (document.getElementById('cfg-smtp-email')?.value || '').trim();
+    const pw = (document.getElementById('cfg-smtp-pass')?.value || '').trim();
+    const resBox = document.getElementById('smtp-test-result');
+    if (!pw || pw.replace(/\s+/g, '').length < 8) {
+      alert('กรุณากรอก Gmail App Password 16 หลักก่อนบันทึกครับ');
+      return;
+    }
+    btnSaveSmtp.disabled = true;
+    btnSaveSmtp.textContent = 'กำลังบันทึก...';
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      const r = await fetch('/api/admin/smtp-config', {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({ email: em, app_password: pw })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (resBox) {
+        resBox.classList.remove('hidden');
+        if (r.ok) {
+          resBox.className = 'p-2 rounded-lg text-[11px] bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
+          resBox.textContent = '✅ ' + (d.message || 'บันทึกสำเร็จ') + (d.synced_central ? ' (ซิงก์เซิร์ฟเวอร์กลางแล้ว)' : '');
+          document.getElementById('cfg-smtp-pass').value = '';
+          loadSmtpStatus();
+        } else {
+          resBox.className = 'p-2 rounded-lg text-[11px] bg-rose-500/20 border border-rose-500/40 text-rose-300';
+          resBox.textContent = '❌ ' + (d.detail || 'บันทึกไม่สำเร็จ');
+        }
+      }
+    } catch (e) {
+      alert('เกิดข้อผิดพลาด: ' + e.message);
+    } finally {
+      btnSaveSmtp.disabled = false;
+      btnSaveSmtp.textContent = '💾 บันทึก Gmail SMTP (ซิงก์เซิร์ฟเวอร์กลาง)';
+    }
+  });
+}
+
+const btnTestSmtp = document.getElementById('btn-test-smtp');
+if (btnTestSmtp) {
+  btnTestSmtp.addEventListener('click', async () => {
+    const resBox = document.getElementById('smtp-test-result');
+    btnTestSmtp.disabled = true;
+    btnTestSmtp.textContent = 'กำลังส่งทดสอบ...';
+    if (resBox) {
+      resBox.classList.remove('hidden');
+      resBox.className = 'p-2 rounded-lg text-[11px] bg-sky-500/20 border border-sky-500/40 text-sky-300';
+      resBox.textContent = '⏳ กำลังส่งอีเมลทดสอบตรงผ่านเซิร์ฟเวอร์ Google...';
+    }
+    try {
+      const headers = {};
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      const r = await fetch('/api/admin/smtp-test', {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin'
+      });
+      const d = await r.json().catch(() => ({}));
+      if (resBox) {
+        if (r.ok) {
+          resBox.className = 'p-2 rounded-lg text-[11px] bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
+          resBox.textContent = d.message || '✅ ส่งอีเมลทดสอบเข้า Inbox สำเร็จ!';
+        } else {
+          resBox.className = 'p-2 rounded-lg text-[11px] bg-rose-500/20 border border-rose-500/40 text-rose-300';
+          resBox.textContent = '❌ ' + (d.detail || 'ส่งไม่สำเร็จ กรุณาตรวจสอบ Gmail App Password');
+        }
+      }
+    } catch (e) {
+      if (resBox) {
+        resBox.className = 'p-2 rounded-lg text-[11px] bg-rose-500/20 border border-rose-500/40 text-rose-300';
+        resBox.textContent = '❌ เกิดข้อผิดพลาด: ' + e.message;
+      }
+    } finally {
+      btnTestSmtp.disabled = false;
+      btnTestSmtp.textContent = '🧪 ทดสอบส่งเข้า Inbox ทันที';
+    }
   });
 }
 

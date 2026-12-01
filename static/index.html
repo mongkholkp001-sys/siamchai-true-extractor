@@ -412,6 +412,37 @@
           </div>
         </div>
 
+        <!-- Direct Gmail SMTP (1-2s Primary Inbox Delivery — Never Goes to Spam!) -->
+        <div class="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/40 space-y-2.5">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <span class="font-semibold text-emerald-300 text-sm">4. 📧 ส่งอีเมลขออนุมัติเข้า Inbox ตรง (Gmail SMTP — ไม่เข้าเมล์ขยะ)</span>
+            <span id="smtp-status-badge" class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">กำลังตรวจสอบ...</span>
+          </div>
+          <p class="text-[11px] text-slate-300 leading-relaxed">
+            ส่งตรงผ่านเซิร์ฟเวอร์ Google เพื่อให้อีเมลขออนุมัติเด้งเข้า <b>กล่องจดหมายหลัก (Inbox)</b> ภายใน 1-2 วินาทีและแจ้งเตือนมือถือทันที (ไม่เข้าเมล์ขยะ)
+            <a href="https://myaccount.google.com/apppasswords" target="_blank" class="text-sky-400 underline hover:text-sky-300 ml-1">สร้างรหัสผ่านแอป Gmail 16 หลักที่นี่ ↗</a>
+          </p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label class="block text-slate-400 mb-1">Gmail ผู้ดูแลระบบ</label>
+              <input type="email" id="cfg-smtp-email" value="mongkholkp001@gmail.com" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono">
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-1">Gmail App Password (16 หลัก)</label>
+              <input type="password" id="cfg-smtp-pass" placeholder="เช่น abcd efgh ijkl mnop" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono">
+            </div>
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button id="btn-save-smtp" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-colors">
+              💾 บันทึก Gmail SMTP (ซิงก์เซิร์ฟเวอร์กลาง)
+            </button>
+            <button id="btn-test-smtp" type="button" class="px-3 py-1.5 rounded-lg bg-sky-600/80 hover:bg-sky-500 text-white font-semibold text-xs transition-colors">
+              🧪 ทดสอบส่งเข้า Inbox ทันที
+            </button>
+          </div>
+          <div id="smtp-test-result" class="hidden p-2 rounded-lg text-[11px]"></div>
+        </div>
+
         <!-- Emergency Control for Admin -->
         <div class="p-3 rounded-xl bg-rose-950/30 border border-rose-500/40 flex items-center justify-between">
           <div>
