@@ -13,7 +13,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
 from backend.browser_factory import create_robust_driver
 
-LOGIN_URL = "https://secure2021-web.siamchai.net/signin/g_8JBhzikdZcuatJaW2QZoKDfmkPszpY#/"
+LOGIN_URL = "https://secure2021-web.siamchai.net/"
 INSPECTION_URL = "https://secure2021-web.siamchai.net/#/installment/inspection"
 
 OUTPUT_COLUMNS = [
@@ -124,7 +124,7 @@ class SiamchaiCrawler:
         )
 
         self.driver.set_page_load_timeout(45)
-        self.driver.implicitly_wait(2)
+        self.driver.implicitly_wait(0)
 
     def is_loading_overlay_active(self) -> bool:
         if not self.driver:
@@ -152,6 +152,32 @@ class SiamchaiCrawler:
                 pass
         return False
 
+    def is_session_expired_or_logged_out(self) -> bool:
+        """Returns True if Siamchai shows session timeout popup, undefined header, or signin page."""
+        if not self.driver:
+            return True
+        try:
+            curr_url = self.driver.current_url.lower()
+            if "signin" in curr_url or "login" in curr_url:
+                return True
+        except Exception:
+            return True
+
+        try:
+            body_txt = self.driver.find_element(By.TAG_NAME, "body").text or ""
+            if any(k in body_txt for k in [
+                "ขาดการติดต่อนานเกินไป",
+                "ขาดการติดต่อกับระบบ",
+                "กรุณาเข้าสู่ระบบใหม่อีกครั้ง",
+                "Session Timeout",
+                "undefined undefined",
+                "ลงชื่อเข้าใช้ระบบ"
+            ]):
+                return True
+        except Exception:
+            pass
+        return False
+
     def recover_driver_session(self):
         self.log("🔄 กำลังรีสตาร์ทเบราว์เซอร์สยามชัยและเชื่อมต่อระบบใหม่อัตโนมัติ...")
         self.close()
@@ -168,47 +194,42 @@ class SiamchaiCrawler:
             self.recover_driver_session()
             return True
 
-        # 1) Check for session timeout popup
-        timeout_detected = False
-        try:
-            popups = self.driver.find_elements(
-                By.XPATH,
-                '//*[contains(text(),"ขาดการติดต่อ") or contains(text(),"หมดอายุ") or contains(text(),"Session Timeout")]'
-            )
-            if any(p.is_displayed() for p in popups):
-                timeout_detected = True
-                self.log("⚠️ ตรวจพบแจ้งเตือนเซสชันขาดการติดต่อ! กำลังล็อกอินใหม่อัตโนมัติ...")
-        except Exception:
-            pass
-
-        if timeout_detected:
-            self.dismiss_popups(timeout=2)
-            time.sleep(1)
-            self.ensure_login_and_inspection()
+        if self.is_session_expired_or_logged_out():
+            self.log("⚠️ เซสชันสยามชัยหมดอายุหรือถูกตัดการเชื่อมต่อ! กำลังล็อกอินใหม่ด้วยเซสชันสดอัตโนมัติ...")
+            self.dismiss_popups(timeout=1.5)
+            time.sleep(0.8)
+            self.ensure_login_and_inspection(force_relogin=True)
             return True
-
-        # 2) Check if redirected back to signin page
-        try:
-            curr_url = self.driver.current_url.lower()
-            if "signin" in curr_url or "login" in curr_url:
-                self.log("⚠️ ตรวจพบหลุดกลับหน้าล็อกอิน! กำลังเข้าสู่ระบบใหม่อัตโนมัติ...")
-                self.ensure_login_and_inspection()
-                return True
-        except Exception:
-            pass
 
         return False
 
-    def ensure_login_and_inspection(self):
+    def ensure_login_and_inspection(self, force_relogin: bool = False):
         try:
             if not self.driver:
                 self.login_and_prepare()
                 return True
-            curr = self.driver.current_url.lower()
-            if "signin" in curr or "login" in curr:
-                self.perform_login_step()
-                time.sleep(3)
-                self.dismiss_popups(timeout=2)
+
+            if force_relogin or self.is_session_expired_or_logged_out():
+                for attempt in range(1, 4):
+                    self.dismiss_popups(timeout=1.5)
+                    # Always open fresh root LOGIN_URL so Siamchai issues a brand-new session token!
+                    if not self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user'):
+                        self.driver.get(LOGIN_URL)
+                        time.sleep(2.2)
+                        self.dismiss_popups(timeout=1.5)
+
+                    if self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user'):
+                        self.perform_login_step()
+                        time.sleep(3.2)
+
+                    if not self.is_session_expired_or_logged_out():
+                        break
+
+                    # If timeout popup still appeared, click ตกลง and retry on the fresh signin page
+                    self.dismiss_popups(timeout=2)
+                    time.sleep(1.5)
+
+            self.dismiss_popups(timeout=2)
             self.ensure_inspection_page()
             return True
         except Exception as e:
@@ -373,25 +394,32 @@ class SiamchaiCrawler:
         self.create_driver()
         self.log("กำลังเปิดหน้า Login สยามชัย...")
         self.driver.get(LOGIN_URL)
-        time.sleep(2)
-        self.dismiss_popups(timeout=2)
+        time.sleep(2.5)
+        self.dismiss_popups(timeout=1.5)
 
-        # Round 1
-        self.log(f"เข้าสู่ระบบสยามชัยด้วยรหัส {self.username}...")
-        self.perform_login_step()
-        time.sleep(3.5)
+        for attempt in range(1, 4):
+            if attempt == 1:
+                self.log(f"เข้าสู่ระบบสยามชัยด้วยรหัส {self.username}...")
+            else:
+                self.log(f"กำลังเชื่อมต่อเซสชันสยามชัยรอบที่ {attempt}...")
 
-        # Handle session timeout popup ("ขาดการติดต่อนานเกินไป กรุณาเข้าสู่ระบบใหม่อีกครั้ง")
-        if "signin" not in self.driver.current_url:
-            self.dismiss_popups(timeout=2)
-            time.sleep(1.5)
+            if not self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user'):
+                self.driver.get(LOGIN_URL)
+                time.sleep(2.2)
+                self.dismiss_popups(timeout=1.5)
 
-        # If redirected back to signin (due to previous session invalidation)
-        if "signin" in self.driver.current_url:
-            self.log("กำลังเชื่อมต่อเซสชันสยามชัยรอบที่ 2...")
             self.perform_login_step()
-            time.sleep(3.5)
+            time.sleep(3.2)
 
+            if not self.is_session_expired_or_logged_out():
+                break
+
+            # Dismiss "ขาดการติดต่อนานเกินไป" dialog so Siamchai redirects to a fresh signin token
+            self.dismiss_popups(timeout=2.5)
+            time.sleep(2.0)
+
+        # Dismiss confidentiality notice ("ห้ามเปิดเผยข้อมูล...") and navigate to inspection page
+        self.dismiss_popups(timeout=2.0)
         self.ensure_inspection_page()
         self.capture_screen()
         self.log("✅ สยามชัยเข้าสู่ระบบและพร้อมค้นหาข้อมูลแล้ว")
