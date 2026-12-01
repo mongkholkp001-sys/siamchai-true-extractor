@@ -12,12 +12,9 @@ import shutil
 if getattr(sys, "frozen", False):
     default_bundle = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-    local_code = os.path.join(exe_dir, "code")
-    global_code = r"C:\Siamchai_True_Hub\code"
-    if os.path.exists(os.path.join(local_code, "static")):
-        BUNDLE_DIR = local_code
-    elif os.path.exists(os.path.join(global_code, "static")):
-        BUNDLE_DIR = global_code
+    ext_code = os.environ.get("CDH_USE_EXTERNAL_CODE", "").strip()
+    if ext_code and os.path.exists(os.path.join(ext_code, "static")):
+        BUNDLE_DIR = ext_code
     else:
         BUNDLE_DIR = default_bundle
     desktop_dir = os.path.join(os.path.expanduser("~"), "Desktop")
@@ -52,7 +49,7 @@ if os.path.exists(bundle_data):
         except Exception:
             pass
 
-# Ensure static files exist in BASE_DIR and C:\Siamchai_True_Hub
+# Ensure fresh static files exist in BASE_DIR and C:\Siamchai_True_Hub
 bundle_static = os.path.join(BUNDLE_DIR, "static")
 for target_static_dir in [os.path.join(BASE_DIR, "static"), r"C:\Siamchai_True_Hub\static"]:
     try:
@@ -61,8 +58,9 @@ for target_static_dir in [os.path.join(BASE_DIR, "static"), r"C:\Siamchai_True_H
             for item in os.listdir(bundle_static):
                 s_file = os.path.join(bundle_static, item)
                 d_file = os.path.join(target_static_dir, item)
-                if not os.path.exists(d_file) or os.path.getmtime(s_file) > os.path.getmtime(d_file):
-                    shutil.copy2(s_file, d_file)
+                if os.path.isfile(s_file):
+                    if not os.path.exists(d_file) or os.path.getsize(s_file) != os.path.getsize(d_file) or os.path.getmtime(s_file) > os.path.getmtime(d_file):
+                        shutil.copy2(s_file, d_file)
     except Exception:
         pass
 
