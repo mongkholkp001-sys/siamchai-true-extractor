@@ -130,6 +130,8 @@ class SiamchaiCrawler:
         if not self.driver:
             return False
         loader_selectors = [
+            ".ui.dimmer.active",
+            ".ui.active.loader",
             ".k-loading-mask",
             ".k-loading-image",
             ".k-loading-color",
@@ -151,6 +153,49 @@ class SiamchaiCrawler:
             except Exception:
                 pass
         return False
+
+    def _reset_xhr_tracker(self):
+        """Installs/resets a lightweight XHR & fetch tracker so wait_search_result knows exact API completion."""
+        try:
+            self.driver.execute_script("""
+                if (!window.__cdhXhrHooked) {
+                    window.__cdhXhrHooked = true;
+                    window.__cdhPending = 0;
+                    window.__cdhCompleted = 0;
+                    const origSend = XMLHttpRequest.prototype.send;
+                    XMLHttpRequest.prototype.send = function() {
+                        window.__cdhPending++;
+                        this.addEventListener('loadend', () => {
+                            window.__cdhPending = Math.max(0, window.__cdhPending - 1);
+                            window.__cdhCompleted++;
+                        });
+                        return origSend.apply(this, arguments);
+                    };
+                    if (window.fetch) {
+                        const origFetch = window.fetch;
+                        window.fetch = function() {
+                            window.__cdhPending++;
+                            return origFetch.apply(this, arguments).finally(() => {
+                                window.__cdhPending = Math.max(0, window.__cdhPending - 1);
+                                window.__cdhCompleted++;
+                            });
+                        };
+                    }
+                }
+                window.__cdhPending = 0;
+                window.__cdhCompleted = 0;
+            """)
+        except Exception:
+            pass
+
+    def _get_xhr_state(self):
+        try:
+            res = self.driver.execute_script("return [window.__cdhPending || 0, window.__cdhCompleted || 0];")
+            if isinstance(res, list) and len(res) == 2:
+                return int(res[0]), int(res[1])
+        except Exception:
+            pass
+        return 0, 0
 
     def is_session_expired_or_logged_out(self) -> bool:
         """Returns True if Siamchai shows session timeout popup, undefined header, or signin page."""
@@ -477,6 +522,8 @@ class SiamchaiCrawler:
         inp.send_keys(Keys.CONTROL, "a")
         inp.send_keys(Keys.BACKSPACE)
         time.sleep(0.1)
+        # Reset XHR/fetch tracker right before typing CID so we track exact API completion
+        self._reset_xhr_tracker()
         inp.send_keys(str(cid))
         time.sleep(0.15)
         inp.send_keys(Keys.ENTER)
@@ -485,9 +532,9 @@ class SiamchaiCrawler:
             self.driver.execute_script("arguments[0].dispatchEvent(new Event('input', {bubbles:true})); arguments[0].dispatchEvent(new Event('change', {bubbles:true})); arguments[0].blur();", inp)
         except Exception:
             pass
-        time.sleep(0.6)
+        time.sleep(0.5)
 
-    def wait_search_result(self, timeout=12):
+    def wait_search_result(self, timeout=20):
         start_time = time.time()
         end_time = start_time + timeout
         empty_since = None
@@ -498,10 +545,13 @@ class SiamchaiCrawler:
             if self.stop_requested:
                 return "STOP"
 
-            self.recover_session_if_needed()
+            if self.recover_session_if_needed():
+                return "RETRY"
 
-            # Check loading spinner / overlay
-            if self.is_loading_overlay_active():
+            # Real-time XHR/fetch + Semantic UI loading dimmer detection:
+            # While Siamchai's backend API is still processing, NEVER cut off early!
+            pending, completed = self._get_xhr_state()
+            if pending > 0 or self.is_loading_overlay_active():
                 loader_seen = True
                 empty_since = None
                 time.sleep(0.2)
@@ -561,15 +611,22 @@ class SiamchaiCrawler:
                 if empty_since is None:
                     empty_since = now
                 else:
-                    required_wait = 1.5 if (loader_seen or not_found_displayed) else 2.5
-                    if (now - empty_since >= required_wait) and (now - start_time >= 1.5):
+                    if completed > 0:
+                        # API definitively completed and pending == 0; wait 1.0s for React DOM/popup settle
+                        required_wait = 1.0
+                    elif loader_seen or not_found_displayed:
+                        required_wait = 1.5
+                    else:
+                        # Fallback if XHR wasn't observed yet: wait safely 4.0s
+                        required_wait = 4.0
+                    if (now - empty_since >= required_wait) and (now - start_time >= 1.2):
                         if self.last_draft_info[1] or self.last_draft_info[0]:
                             return "DRAFT"
                         return "NOT_FOUND"
             else:
                 empty_since = None
 
-            time.sleep(0.25)
+            time.sleep(0.2)
 
         if self.last_draft_info[1] or self.last_draft_info[0]:
             return "DRAFT"
@@ -729,23 +786,36 @@ class SiamchaiCrawler:
         if not cid_str or self.stop_requested:
             return self.make_not_found(cid)
 
-        self.recover_session_if_needed()
-        self.ensure_back_to_search()
-        self.clear_search_input()
-        self.enter_search_cid(cid_str)
-        res = self.wait_search_result(timeout=12)
+        res = "NOT_FOUND"
+        for attempt in range(2):
+            self.recover_session_if_needed()
+            self.ensure_back_to_search()
+            self.clear_search_input()
+            self.enter_search_cid(cid_str)
+            res = self.wait_search_result(timeout=20)
+            if res != "RETRY":
+                break
         self.capture_screen()
 
         if res == "FOUND":
+            self._reset_xhr_tracker()
             if self.click_first_arrow():
-                time.sleep(1.2)
+                time.sleep(0.8)
                 self.close_dialog_if_open()
                 try:
-                    WebDriverWait(self.driver, 10).until(
+                    WebDriverWait(self.driver, 15).until(
                         EC.presence_of_element_located((By.XPATH, '//*[@id="customer.nationid"] | //*[@id="cus_mobile"]'))
                     )
                 except Exception:
-                    time.sleep(1)
+                    time.sleep(1.2)
+                # Wait for detail page XHR/dimmer to finish so all fields are fully populated
+                detail_end = time.time() + 12.0
+                while time.time() < detail_end:
+                    p, _ = self._get_xhr_state()
+                    if p == 0 and not self.is_loading_overlay_active():
+                        break
+                    time.sleep(0.2)
+                time.sleep(0.35)
                 self.close_dialog_if_open()
                 row = self.extract_details(cid_str)
                 self.capture_screen()
