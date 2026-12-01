@@ -810,6 +810,12 @@ def record_approval(
     customers[clean_u] = rec
     save_online_customers(customers)
 
+    # Auto-clear any matching pending approval request
+    try:
+        remove_pending_request(clean_u, clean_mch)
+    except Exception:
+        pass
+
     # Sync to local users.json as member
     try:
         from backend.storage import load_users, save_users
@@ -1252,3 +1258,98 @@ def delete_online_customer(username: str) -> Dict[str, Any]:
         save_online_customers(customers)
         return {"ok": True, "username": clean_u}
     return {"ok": False, "error": f"ไม่พบผู้ใช้ '{clean_u}'"}
+
+
+# ==========================================================================
+# 🔔 INSTANT PENDING APPROVAL QUEUE (Central VPS <-> Admin Panel)
+# ==========================================================================
+def get_pending_requests_path() -> str:
+    from backend.storage import DATA_DIR
+    return os.path.join(DATA_DIR, "pending_requests.json")
+
+
+def load_pending_requests() -> List[Dict[str, Any]]:
+    path = get_pending_requests_path()
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+    return []
+
+
+def save_pending_requests(items: List[Dict[str, Any]]):
+    path = get_pending_requests_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def add_pending_request(
+    username: str,
+    password: str,
+    customer_name: str,
+    phone: str,
+    machine_id: str,
+    mac_address: str = "",
+    lan_ip: str = "",
+    public_ip: str = "",
+    quota_desc: str = "",
+    is_new: bool = True
+) -> Dict[str, Any]:
+    clean_u = (username or "").strip().lower()
+    clean_mch = (machine_id or "").strip().upper()
+    clean_mac = (mac_address or "").strip().upper()
+    clean_lan = (lan_ip or "").strip()
+    clean_pub = (public_ip or "").strip()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    items = load_pending_requests()
+    # Deduplicate by (username, machine_id)
+    items = [
+        it for it in items
+        if not (str(it.get("username", "")).strip().lower() == clean_u and str(it.get("machine_id", "")).strip().upper() == clean_mch)
+    ]
+
+    entry = {
+        "username": clean_u,
+        "password": password or "",
+        "customer_name": (customer_name or "").strip() or clean_u,
+        "phone": (phone or "").strip() or "-",
+        "machine_id": clean_mch,
+        "mac_address": clean_mac,
+        "lan_ip": clean_lan,
+        "public_ip": clean_pub,
+        "quota_desc": quota_desc or "",
+        "is_new": bool(is_new),
+        "requested_at": now_str,
+        "ts": int(time.time()),
+    }
+    items.insert(0, entry)
+    if len(items) > 100:
+        items = items[:100]
+    save_pending_requests(items)
+    return entry
+
+
+def remove_pending_request(username: str, machine_id: str = "") -> bool:
+    clean_u = (username or "").strip().lower()
+    clean_mch = (machine_id or "").strip().upper()
+    items = load_pending_requests()
+    before = len(items)
+    if clean_mch:
+        items = [
+            it for it in items
+            if not (str(it.get("username", "")).strip().lower() == clean_u and str(it.get("machine_id", "")).strip().upper() == clean_mch)
+        ]
+    else:
+        items = [it for it in items if str(it.get("username", "")).strip().lower() != clean_u]
+    if len(items) != before:
+        save_pending_requests(items)
+        return True
+    return False

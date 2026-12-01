@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import socket
+import json
 import asyncio
 import threading
 from typing import List, Optional
@@ -48,7 +49,10 @@ from backend.license_manager import (
     set_customer_disabled,
     update_customer_license_admin,
     reset_customer_devices,
-    delete_online_customer
+    delete_online_customer,
+    load_pending_requests,
+    add_pending_request,
+    remove_pending_request
 )
 
 app = FastAPI(title="Siamchai & TrueCorp Unified Extractor")
@@ -485,11 +489,13 @@ async def api_admin_list_customers(request: Request):
     is_central = _is_central_server(request)
     central_connected = is_central
     online_list = []
+    pending_list = []
 
     if is_central:
         online_list = list_all_online_customers()
+        pending_list = load_pending_requests()
     else:
-        # Fetch live customers list from Central VPS Server first!
+        # Fetch live customers + pending requests from Central VPS Server first!
         try:
             r = requests.get(
                 f"{CENTRAL_SERVER_URL}/api/admin/customers",
@@ -499,6 +505,7 @@ async def api_admin_list_customers(request: Request):
             if r.status_code == 200:
                 payload = r.json()
                 online_list = payload.get("customers", [])
+                pending_list = payload.get("pending_requests", [])
                 central_connected = True
         except Exception:
             central_connected = False
@@ -507,6 +514,13 @@ async def api_admin_list_customers(request: Request):
         for c in list_all_online_customers():
             if str(c.get("username", "")).lower() not in existing_u:
                 online_list.append(c)
+        # Merge local pending requests if any
+        seen_p = {(str(p.get("username", "")).lower(), str(p.get("machine_id", "")).upper()) for p in pending_list}
+        for p in load_pending_requests():
+            key_p = (str(p.get("username", "")).lower(), str(p.get("machine_id", "")).upper())
+            if key_p not in seen_p:
+                pending_list.append(p)
+                seen_p.add(key_p)
 
     # Merge with local users.json (so Admin sees both online-approved clients AND locally created accounts)
     from datetime import date, datetime
@@ -602,9 +616,120 @@ async def api_admin_list_customers(request: Request):
         "total_logins": sum(int(c.get("login_count", 0)) for c in ordered),
         "total_searches": sum(int(c.get("search_count", 0)) for c in ordered),
         "total_ids_searched": sum(int(c.get("total_ids_searched", 0)) for c in ordered),
+        "pending_count": len(pending_list),
         "central_connected": central_connected
     }
-    return {"status": "ok", "summary": summary, "customers": ordered}
+    return {"status": "ok", "summary": summary, "customers": ordered, "pending_requests": pending_list}
+
+
+class PendingApproveRequest(BaseModel):
+    username: str
+    machine_id: str
+    days: int
+    customer_name: Optional[str] = ""
+    phone: Optional[str] = ""
+    password: Optional[str] = ""
+    mac_address: Optional[str] = ""
+    lan_ip: Optional[str] = ""
+    force: Optional[bool] = False
+
+
+@app.post("/api/admin/pending/approve")
+async def api_admin_approve_pending(req: PendingApproveRequest, request: Request):
+    """Admin approves a pending activation request directly from Admin Control Center (0.2s, no email wait!)."""
+    _require_admin_or_central_secret(request)
+    clean_u = (req.username or "").strip().lower()
+    clean_mch = (req.machine_id or "").strip().upper()
+    if not clean_u or not clean_mch:
+        raise HTTPException(status_code=400, detail="ข้อมูลคำขอไม่ครบถ้วน")
+
+    # Fill missing password/info from pending queue if available
+    pwd = req.password or ""
+    cust_name = req.customer_name or clean_u
+    phone = req.phone or ""
+    mac_addr = req.mac_address or ""
+    lan_ip = req.lan_ip or ""
+    for p in load_pending_requests():
+        if str(p.get("username", "")).lower() == clean_u and str(p.get("machine_id", "")).upper() == clean_mch:
+            if not pwd:
+                pwd = p.get("password", "")
+            if not req.customer_name and p.get("customer_name"):
+                cust_name = p.get("customer_name")
+            if not phone and p.get("phone"):
+                phone = p.get("phone")
+            if not mac_addr and p.get("mac_address"):
+                mac_addr = p.get("mac_address")
+            if not lan_ip and p.get("lan_ip"):
+                lan_ip = p.get("lan_ip")
+            break
+
+    if not _is_central_server(request):
+        try:
+            r = requests.post(
+                f"{CENTRAL_SERVER_URL}/api/admin/pending/approve",
+                json={
+                    "username": clean_u,
+                    "machine_id": clean_mch,
+                    "days": int(req.days),
+                    "customer_name": cust_name,
+                    "phone": phone,
+                    "password": pwd,
+                    "mac_address": mac_addr,
+                    "lan_ip": lan_ip,
+                    "force": bool(req.force)
+                },
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=6
+            )
+            if r.status_code == 200:
+                remove_pending_request(clean_u, clean_mch)
+                return r.json()
+            try:
+                err_msg = r.json().get("detail", "อนุมัติบนเซิร์ฟเวอร์กลางไม่สำเร็จ")
+            except Exception:
+                err_msg = f"HTTP {r.status_code}"
+            raise HTTPException(status_code=r.status_code, detail=err_msg)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"เชื่อมต่อเซิร์ฟเวอร์กลางไม่สำเร็จ: {e}")
+
+    res = record_approval(
+        machine_id=clean_mch,
+        days=int(req.days),
+        customer_name=cust_name,
+        phone=phone,
+        username=clean_u,
+        password=pwd,
+        mac_address=mac_addr,
+        lan_ip=lan_ip,
+        public_ip=request.client.host if request.client else "",
+        force_add=bool(req.force)
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "ไม่สามารถอนุมัติสิทธิ์ได้"))
+    remove_pending_request(clean_u, clean_mch)
+    return {"status": "ok", "approval": res}
+
+
+@app.delete("/api/admin/pending/{username}")
+async def api_admin_delete_pending(username: str, request: Request, mch: Optional[str] = ""):
+    """Admin dismisses/deletes a pending activation request."""
+    _require_admin_or_central_secret(request)
+    clean_u = (username or "").strip().lower()
+    clean_mch = (mch or "").strip().upper()
+    if not _is_central_server(request):
+        try:
+            requests.delete(
+                f"{CENTRAL_SERVER_URL}/api/admin/pending/{clean_u}",
+                params={"mch": clean_mch},
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=5
+            )
+        except Exception:
+            pass
+    remove_pending_request(clean_u, clean_mch)
+    return {"status": "ok", "username": clean_u}
 
 @app.post("/api/admin/customers/{username}/toggle-status")
 async def api_admin_toggle_customer(username: str, req: ToggleStatusRequest, request: Request):
@@ -873,16 +998,253 @@ async def api_license_check_user_quota(
 
     return check_user_quota(clean_u, clean_p, clean_mch, mac_address=eff_mac, lan_ip=eff_lan, public_ip=pub_ip)
 
-@app.post("/api/license/request")
-async def api_license_request_email(req: LicenseEmailRequest, request: Request):
-    """
-    Sends activation request with customer info, User credentials, Machine ID, MAC Address, IP,
-    2-condition slot status (Username + MAC/IP), and ALL 7 1-Click Approval Links
-    (7, 15, 30, 60, 90, 360 days & Lifetime) directly to mongkholkp001@gmail.com.
-    """
+def _load_smtp_config() -> dict:
+    """Loads optional direct Gmail SMTP config from env or data/smtp_config.json for 1-second email delivery."""
+    env_email = os.environ.get("SMTP_EMAIL", "").strip()
+    env_pass = os.environ.get("SMTP_APP_PASSWORD", "").strip().replace(" ", "")
+    if env_email and env_pass:
+        return {"email": env_email, "app_password": env_pass}
+    try:
+        from backend.storage import DATA_DIR
+        cfg_path = os.path.join(DATA_DIR, "smtp_config.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            em = str(data.get("email", "")).strip()
+            pw = str(data.get("app_password", "")).strip().replace(" ", "")
+            if em and pw:
+                return {"email": em, "app_password": pw}
+    except Exception:
+        pass
+    return {}
+
+
+def _send_gmail_smtp(subject: str, info_rows: list, approve_links: list) -> bool:
+    """Sends rich HTML approval email directly via Gmail SMTP SSL (465) in ~1-2 seconds."""
+    cfg = _load_smtp_config()
+    if not cfg:
+        return False
+    try:
+        import smtplib
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from html import escape
+
+        rows_html = "".join(
+            f"<tr><td style='padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#475569;font-weight:600;width:38%;'>{escape(k)}</td>"
+            f"<td style='padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#0f172a;font-family:monospace;'>{escape(str(v))}</td></tr>"
+            for k, v in info_rows
+        )
+        btns_html = "".join(
+            f"<a href='{escape(url)}' style='display:inline-block;margin:5px 6px 5px 0;padding:10px 16px;"
+            f"background:{color};color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;font-size:13px;'>"
+            f"{escape(label)}</a>"
+            for label, url, color in approve_links
+        )
+        html_body = f"""
+        <div style="font-family:'Segoe UI',Tahoma,sans-serif;max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">
+          <div style="background:#1e293b;color:#ffffff;padding:18px 22px;">
+            <h2 style="margin:0;font-size:18px;">🔐 คำขอเปิดใช้งาน Customer Data Hub</h2>
+          </div>
+          <div style="padding:18px 22px;">
+            <table style="width:100%;border-collapse:collapse;font-size:13px;">{rows_html}</table>
+            <div style="margin-top:20px;padding-top:16px;border-top:2px solid #e2e8f0;">
+              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:10px;">⚡ คลิกปุ่มเพื่ออนุมัติทันที (1-Click Approval):</div>
+              <div>{btns_html}</div>
+            </div>
+          </div>
+        </div>
+        """
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = cfg["email"]
+        msg["To"] = CONTACT_EMAIL
+        msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12) as server:
+            server.login(cfg["email"], cfg["app_password"])
+            server.sendmail(cfg["email"], [CONTACT_EMAIL], msg.as_string())
+        return True
+    except Exception as e:
+        print(f"[Email-SMTP] fallback to FormSubmit due to: {e}", flush=True)
+        return False
+
+
+def _dispatch_approval_email_bg(payload: dict, info_rows: list, approve_links: list, origin_url: str = "http://localhost:8088"):
+    """Dispatches approval email in background thread (never blocks UI!). Prefers Direct Gmail SMTP, falls back to FormSubmit."""
+    def _worker():
+        # 1. Try ultra-fast Direct Gmail SMTP (1-2s straight to Inbox) if configured
+        if _send_gmail_smtp(payload.get("_subject", "Customer Data Hub Request"), info_rows, approve_links):
+            print(f"[Email] Sent directly via Gmail SMTP to {CONTACT_EMAIL}", flush=True)
+            return
+        # 2. Fallback to FormSubmit AJAX (non-blocking with _captcha=false & 1 retry)
+        fs_payload = dict(payload)
+        fs_payload["_captcha"] = "false"
+        headers = {
+            "Accept": "application/json",
+            "Origin": origin_url,
+            "Referer": origin_url.rstrip("/") + "/"
+        }
+        for attempt in range(2):
+            try:
+                r = requests.post(
+                    f"https://formsubmit.co/ajax/{CONTACT_EMAIL}",
+                    json=fs_payload,
+                    headers=headers,
+                    timeout=25
+                )
+                if r.status_code < 400:
+                    print(f"[Email] Dispatched via FormSubmit (attempt {attempt+1}, HTTP {r.status_code})", flush=True)
+                    return
+            except Exception as e:
+                print(f"[Email] FormSubmit attempt {attempt+1} error: {e}", flush=True)
+            time.sleep(2.5)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+
+def _build_approval_email_artifacts(
+    clean_u: str,
+    clean_p: str,
+    cust_name: str,
+    phone: str,
+    clean_machine: str,
+    clean_mac: str,
+    clean_lan: str,
+    user_status_label: str,
+    quota_desc: str
+):
     from datetime import datetime
     import urllib.parse
     import base64
+
+    cust_encoded = urllib.parse.quote(cust_name)
+    mac_encoded = urllib.parse.quote(clean_mac)
+    lan_encoded = urllib.parse.quote(clean_lan)
+    pwd_b64 = base64.urlsafe_b64encode(clean_p.encode("utf-8")).decode("ascii")
+
+    base_link = (
+        f"{CENTRAL_SERVER_URL}/api/license/approve"
+        f"?mch={clean_machine}&user={clean_u}&name={cust_encoded}&phone={phone}"
+        f"&pwd={pwd_b64}&mac={mac_encoded}&lan_ip={lan_encoded}"
+    )
+
+    def _mk_link(d: int) -> str:
+        tok = create_approval_token(clean_machine, d, clean_u)
+        return f"{base_link}&days={d}&token={tok}"
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    subject = f"[Customer Data Hub] ขอเปิดใช้งาน: User {clean_u} ({quota_desc})"
+    info_rows = [
+        ("1. ชื่อผู้ใช้ (Username)", clean_u),
+        ("2. ประเภทบัญชี", user_status_label),
+        ("3. ชื่อลูกค้า / บริษัท", cust_name),
+        ("4. เบอร์โทรติดต่อ", phone),
+        ("5. รหัสประจำเครื่อง (Machine ID)", clean_machine),
+        ("6. MAC Address / LAN IP", f"{clean_mac} / {clean_lan}"),
+        ("7. ลำดับโควต้าสิทธิ์ (Username+MAC/IP)", quota_desc),
+        ("8. วันเวลาที่ส่งคำขอ", now_str),
+    ]
+    approve_links = [
+        ("✅ อนุมัติ 7 วัน", _mk_link(7), "#0284c7"),
+        ("✅ อนุมัติ 15 วัน", _mk_link(15), "#0284c7"),
+        ("✅ อนุมัติ 30 วัน", _mk_link(30), "#059669"),
+        ("✅ อนุมัติ 60 วัน", _mk_link(60), "#059669"),
+        ("✅ อนุมัติ 90 วัน", _mk_link(90), "#4f46e5"),
+        ("✅ อนุมัติ 360 วัน", _mk_link(360), "#7c3aed"),
+        ("♾️ อนุมัติ ตลอดชีพ", _mk_link(LIFETIME_DAYS), "#d97706"),
+    ]
+    payload = {
+        "_subject": subject,
+        "_template": "table",
+        "_captcha": "false",
+        "1. ชื่อผู้ใช้ (Username)": clean_u,
+        "2. ประเภทบัญชี": user_status_label,
+        "3. ชื่อลูกค้า / บริษัท": cust_name,
+        "4. เบอร์โทรติดต่อ": phone,
+        "5. รหัสประจำเครื่อง (Machine ID)": clean_machine,
+        "6. MAC Address / LAN IP": f"{clean_mac} / {clean_lan}",
+        "7. ลำดับโควต้าสิทธิ์ (Username+MAC/IP)": quota_desc,
+        "8. วันเวลาที่ส่งคำขอ": now_str,
+        "👉 [1. คลิกอนุมัติ 7 วัน]": approve_links[0][1],
+        "👉 [2. คลิกอนุมัติ 15 วัน]": approve_links[1][1],
+        "👉 [3. คลิกอนุมัติ 30 วัน (1 เดือน)]": approve_links[2][1],
+        "👉 [4. คลิกอนุมัติ 60 วัน (2 เดือน)]": approve_links[3][1],
+        "👉 [5. คลิกอนุมัติ 90 วัน (3 เดือน)]": approve_links[4][1],
+        "👉 [6. คลิกอนุมัติ 360 วัน (1 ปี)]": approve_links[5][1],
+        "👉 [7. คลิกอนุมัติ ตลอดชีพ (Lifetime)]": approve_links[6][1],
+    }
+    return payload, info_rows, approve_links
+
+
+@app.post("/api/license/pending-request")
+async def api_license_pending_request(req: LicenseEmailRequest, request: Request):
+    """
+    Central VPS instant queue endpoint (~0.03s):
+    1) Validates quota & stores pending request immediately for Admin Control Center 1-Click approval.
+    2) Dispatches email to mongkholkp001@gmail.com asynchronously (never blocks customer UI!).
+    """
+    clean_u = (req.username or "").strip().lower()
+    clean_p = (req.password or "").strip()
+    clean_machine = (req.machine_id or "").strip().upper()
+    clean_mac = (req.mac_address or "").strip().upper()
+    clean_lan = (req.lan_ip or "").strip()
+    pub_ip = request.client.host if request.client else ""
+    cust_name = (req.customer_name or "").strip() or clean_u
+    phone = (req.phone or "").strip() or "-"
+
+    if not clean_u or len(clean_u) < 3:
+        raise HTTPException(status_code=400, detail="กรุณาระบุชื่อผู้ใช้ (Username) อย่างน้อย 3 ตัวอักษร")
+    if not clean_p or len(clean_p) < 4:
+        raise HTTPException(status_code=400, detail="กรุณากำหนดรหัสผ่าน (Password) อย่างน้อย 4 ตัวอักษร")
+
+    quota = check_user_quota(clean_u, clean_p, clean_machine, mac_address=clean_mac, lan_ip=clean_lan, public_ip=pub_ip)
+    if not quota.get("ok"):
+        raise HTTPException(status_code=400, detail=quota.get("error", "การตรวจสอบชื่อผู้ใช้และรหัสผ่านไม่ผ่าน"))
+
+    is_new = quota.get("is_new", True)
+    user_status_label = "บัญชีผู้ใช้ใหม่ (เพิ่งลงทะเบียน)" if is_new else "บัญชีเดิมที่มีอยู่แล้ว"
+    quota_desc = f"สิทธิ์ที่ {quota['slot_for_this_machine']} จากทั้งหมด {quota['max_machines']} สิทธิ์ (ปัจจุบันผูกแล้ว {quota['machine_count']} สิทธิ์)"
+    if quota.get("quota_exceeded"):
+        quota_desc = f"⚠️ แจ้งเตือน: ผู้ใช้ '{clean_u}' ใช้โควต้าครบ {quota['max_machines']} สิทธิ์แล้ว! (เครื่องเดิม: {', '.join(quota.get('current_machines', []))})"
+
+    add_pending_request(
+        username=clean_u,
+        password=clean_p,
+        customer_name=cust_name,
+        phone=phone,
+        machine_id=clean_machine,
+        mac_address=clean_mac,
+        lan_ip=clean_lan,
+        public_ip=pub_ip,
+        quota_desc=quota_desc,
+        is_new=is_new
+    )
+
+    payload, info_rows, approve_links = _build_approval_email_artifacts(
+        clean_u, clean_p, cust_name, phone, clean_machine, clean_mac, clean_lan, user_status_label, quota_desc
+    )
+    _dispatch_approval_email_bg(payload, info_rows, approve_links, origin_url=CENTRAL_SERVER_URL)
+
+    return {
+        "status": "ok",
+        "queued_instantly": True,
+        "email_dispatched_by": "central",
+        "username": clean_u,
+        "machine_id": clean_machine,
+        "quota": quota
+    }
+
+
+@app.post("/api/license/request")
+async def api_license_request_email(req: LicenseEmailRequest, request: Request):
+    """
+    Instant non-blocking activation request (<0.3s response!):
+    1) Registers immediately in Central VPS Pending Queue (Admin sees it instantly in 'จัดการผู้ใช้').
+    2) Dispatches approval email with ALL 7 links (7/15/30/60/90/360/Lifetime) asynchronously in background
+       to mongkholkp001@gmail.com (prefers Direct Gmail SMTP if configured, else FormSubmit).
+    """
     fp = get_client_fingerprint()
     clean_u = (req.username or "").strip().lower()
     clean_p = (req.password or "").strip()
@@ -891,9 +1253,6 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
     clean_lan = (req.lan_ip or "").strip() or fp["lan_ip"]
     pub_ip = request.client.host if request.client else ""
     cust_name = (req.customer_name or "").strip() or clean_u
-    cust_encoded = urllib.parse.quote(cust_name)
-    mac_encoded = urllib.parse.quote(clean_mac)
-    lan_encoded = urllib.parse.quote(clean_lan)
     phone = (req.phone or "").strip() or "-"
 
     if not clean_u or len(clean_u) < 3:
@@ -901,12 +1260,51 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
     if not clean_p or len(clean_p) < 4:
         raise HTTPException(status_code=400, detail="กรุณากำหนดรหัสผ่าน (Password) อย่างน้อย 4 ตัวอักษร")
 
-    # Check credentials & 2-condition slot quota (Username + MAC/IP)
+    # Fast Path: Submit directly to Central VPS (~0.03s) which queues for Admin Panel + sends email in background!
+    if not _is_central_server(request):
+        try:
+            r = requests.post(
+                f"{CENTRAL_SERVER_URL}/api/license/pending-request",
+                json={
+                    "username": clean_u,
+                    "password": clean_p,
+                    "customer_name": cust_name,
+                    "phone": phone,
+                    "machine_id": clean_machine,
+                    "mac_address": clean_mac,
+                    "lan_ip": clean_lan
+                },
+                timeout=4
+            )
+            if r.status_code == 200:
+                c_data = r.json()
+                return {
+                    "status": "ok",
+                    "queued_instantly": True,
+                    "message": f"ส่งคำขอสำเร็จทันที! แจ้งเตือนขึ้นหน้าแอดมินและส่งเข้าอีเมล {CONTACT_EMAIL} แล้ว (ผู้ดูแลระบบสามารถกดอนุมัติ 7/15/30/60/90/360 วัน หรือตลอดชีพ ได้ทันที)",
+                    "username": clean_u,
+                    "machine_id": clean_machine,
+                    "mac_address": clean_mac,
+                    "lan_ip": clean_lan,
+                    "quota": c_data.get("quota")
+                }
+            elif r.status_code == 400:
+                try:
+                    detail = r.json().get("detail", "การตรวจสอบชื่อผู้ใช้และรหัสผ่านไม่ผ่าน")
+                except Exception:
+                    detail = "การตรวจสอบชื่อผู้ใช้และรหัสผ่านไม่ผ่าน"
+                raise HTTPException(status_code=400, detail=detail)
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    # Fallback / Direct Central Server Path: validate locally, queue locally, dispatch email in background (<0.2s)
     quota = None
     if not _is_central_server(request):
         try:
             params = {"u": clean_u, "p": clean_p, "mch": clean_machine, "mac": clean_mac, "lan_ip": clean_lan}
-            r = requests.get(f"{CENTRAL_SERVER_URL}/api/license/check-user-quota", params=params, timeout=5)
+            r = requests.get(f"{CENTRAL_SERVER_URL}/api/license/check-user-quota", params=params, timeout=3)
             if r.status_code == 200:
                 quota = r.json()
         except Exception:
@@ -924,56 +1322,27 @@ async def api_license_request_email(req: LicenseEmailRequest, request: Request):
     if quota.get("quota_exceeded"):
         quota_desc = f"⚠️ แจ้งเตือน: ผู้ใช้ '{clean_u}' ใช้โควต้าครบ {quota['max_machines']} สิทธิ์แล้ว! (เครื่องเดิม: {', '.join(quota.get('current_machines', []))})"
 
-    # Encode password for approval link
-    pwd_b64 = base64.urlsafe_b64encode(clean_p.encode("utf-8")).decode("ascii")
-
-    # Generate ALL 7 1-Click approval links for Admin (7, 15, 30, 60, 90, 360 days & Lifetime)
-    base_link = (
-        f"{CENTRAL_SERVER_URL}/api/license/approve"
-        f"?mch={clean_machine}&user={clean_u}&name={cust_encoded}&phone={phone}"
-        f"&pwd={pwd_b64}&mac={mac_encoded}&lan_ip={lan_encoded}"
+    add_pending_request(
+        username=clean_u,
+        password=clean_p,
+        customer_name=cust_name,
+        phone=phone,
+        machine_id=clean_machine,
+        mac_address=clean_mac,
+        lan_ip=clean_lan,
+        public_ip=pub_ip,
+        quota_desc=quota_desc,
+        is_new=is_new
     )
 
-    def _mk_link(d: int) -> str:
-        tok = create_approval_token(clean_machine, d, clean_u)
-        return f"{base_link}&days={d}&token={tok}"
-
-    payload = {
-        "_subject": f"[Customer Data Hub] ขอเปิดใช้งาน: User {clean_u} ({quota_desc})",
-        "_template": "table",
-        "1. ชื่อผู้ใช้ (Username)": clean_u,
-        "2. ประเภทบัญชี": user_status_label,
-        "3. ชื่อลูกค้า / บริษัท": cust_name,
-        "4. เบอร์โทรติดต่อ": phone,
-        "5. รหัสประจำเครื่อง (Machine ID)": clean_machine,
-        "6. MAC Address / LAN IP": f"{clean_mac} / {clean_lan}",
-        "7. ลำดับโควต้าสิทธิ์ (Username+MAC/IP)": quota_desc,
-        "8. วันเวลาที่ส่งคำขอ": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "👉 [1. คลิกอนุมัติ 7 วัน]": _mk_link(7),
-        "👉 [2. คลิกอนุมัติ 15 วัน]": _mk_link(15),
-        "👉 [3. คลิกอนุมัติ 30 วัน (1 เดือน)]": _mk_link(30),
-        "👉 [4. คลิกอนุมัติ 60 วัน (2 เดือน)]": _mk_link(60),
-        "👉 [5. คลิกอนุมัติ 90 วัน (3 เดือน)]": _mk_link(90),
-        "👉 [6. คลิกอนุมัติ 360 วัน (1 ปี)]": _mk_link(360),
-        "👉 [7. คลิกอนุมัติ ตลอดชีพ (Lifetime)]": _mk_link(LIFETIME_DAYS)
-    }
-
-    try:
-        res = requests.post(
-            f"https://formsubmit.co/ajax/{CONTACT_EMAIL}",
-            json=payload,
-            headers={
-                "Accept": "application/json",
-                "Origin": "http://localhost:8088",
-                "Referer": "http://localhost:8088/"
-            },
-            timeout=12
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"ส่งอีเมลไม่สำเร็จ: {e}")
+    payload, info_rows, approve_links = _build_approval_email_artifacts(
+        clean_u, clean_p, cust_name, phone, clean_machine, clean_mac, clean_lan, user_status_label, quota_desc
+    )
+    _dispatch_approval_email_bg(payload, info_rows, approve_links, origin_url="http://localhost:8088")
 
     return {
         "status": "ok",
+        "queued_instantly": True,
         "message": f"ระบบได้ส่งคำขอพร้อมรหัสเครื่องและ MAC/IP ไปยังอีเมล {CONTACT_EMAIL} เรียบร้อยแล้ว! (ผู้ดูแลระบบสามารถกดอนุมัติ 7/15/30/60/90/360 วัน หรือตลอดชีพ ได้ทันที)",
         "username": clean_u,
         "machine_id": clean_machine,
@@ -1342,7 +1711,7 @@ async def api_force_reset():
         "stopped_count": cnt
     }
 
-APP_VERSION = "2026.12.01.4"
+APP_VERSION = "2026.12.01.5"
 
 @app.get("/api/client/version")
 async def api_client_version():

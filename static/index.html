@@ -84,9 +84,10 @@
         </button>
 
         <!-- User Management Button (Admin only) -->
-        <button id="btn-users-mgmt" title="จัดการบัญชีผู้ใช้งาน" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-xs font-medium border border-indigo-500/40 transition-colors">
+        <button id="btn-users-mgmt" title="จัดการบัญชีผู้ใช้งาน" class="relative flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 text-xs font-medium border border-indigo-500/40 transition-colors">
           <svg class="w-4 h-4 text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z" /></svg>
           <span>จัดการผู้ใช้</span>
+          <span id="admin-pending-badge" class="hidden px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold animate-pulse">0</span>
         </button>
 
         <!-- System Settings (Admin only) -->
@@ -467,6 +468,17 @@
           <div id="stat-total-logins" class="text-xl font-bold text-sky-400 mt-0.5">- ครั้ง</div>
           <div id="stat-total-searches" class="text-[10px] text-sky-300/80">ค้นหา: - ครั้ง (- เลข)</div>
         </div>
+      </div>
+
+      <!-- Instant Pending Approval Requests Panel (No waiting for Email!) -->
+      <div id="pending-requests-panel" class="hidden p-3.5 rounded-xl bg-amber-950/35 border border-amber-500/50 space-y-2.5 max-h-60 overflow-y-auto">
+        <div class="flex items-center justify-between gap-2">
+          <div class="text-xs font-bold text-amber-300 flex items-center gap-2">
+            <span class="inline-block w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
+            <span>🔔 คำขอเปิดใช้งานรออนุมัติ (<span id="pending-requests-count">0</span> รายการ) — กดอนุมัติได้ทันทีโดยไม่ต้องรออีเมล!</span>
+          </div>
+        </div>
+        <div id="pending-requests-list" class="space-y-2"></div>
       </div>
 
       <!-- Add New User Form -->

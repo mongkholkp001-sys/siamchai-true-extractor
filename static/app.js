@@ -55,6 +55,7 @@ async function initCurrentUser() {
         if (btnSettings) btnSettings.classList.remove('hidden');
         if (btnResetAll) btnResetAll.classList.remove('hidden');
         if (btnOpenLicGen) btnOpenLicGen.classList.remove('hidden');
+        if (typeof startAdminPendingPolling === 'function') startAdminPendingPolling();
       } else {
         if (btnUsersMgmt) btnUsersMgmt.classList.add('hidden');
         if (btnSettings) btnSettings.classList.add('hidden');
@@ -1067,10 +1068,174 @@ async function loadUsersList() {
       }
     }
 
+    renderPendingRequestsPanel(data.pending_requests || []);
     renderAdminCustomersTable(cachedAdminCustomers);
   } catch (err) {
     usersTableBody.innerHTML = `<tr><td colspan="6" class="p-4 text-center text-rose-400">เกิดข้อผิดพลาด: ${err.message}</td></tr>`;
   }
+}
+
+function updateAdminPendingBadge(count) {
+  const badge = document.getElementById('admin-pending-badge');
+  if (!badge) return;
+  if (count > 0) {
+    badge.textContent = String(count);
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderPendingRequestsPanel(list) {
+  const panel = document.getElementById('pending-requests-panel');
+  const container = document.getElementById('pending-requests-list');
+  const countEl = document.getElementById('pending-requests-count');
+  const items = Array.isArray(list) ? list : [];
+  updateAdminPendingBadge(items.length);
+  if (!panel || !container) return;
+
+  if (items.length === 0) {
+    panel.classList.add('hidden');
+    container.innerHTML = '';
+    return;
+  }
+
+  panel.classList.remove('hidden');
+  if (countEl) countEl.textContent = String(items.length);
+
+  const dayOpts = [
+    { d: 7, label: '7 วัน', cls: 'bg-sky-600/80 hover:bg-sky-500' },
+    { d: 15, label: '15 วัน', cls: 'bg-sky-600/80 hover:bg-sky-500' },
+    { d: 30, label: '30 วัน', cls: 'bg-emerald-600/85 hover:bg-emerald-500' },
+    { d: 60, label: '60 วัน', cls: 'bg-emerald-600/85 hover:bg-emerald-500' },
+    { d: 90, label: '90 วัน', cls: 'bg-indigo-600/85 hover:bg-indigo-500' },
+    { d: 360, label: '360 วัน', cls: 'bg-purple-600/85 hover:bg-purple-500' },
+    { d: 99999, label: 'ตลอดชีพ', cls: 'bg-amber-600/90 hover:bg-amber-500' }
+  ];
+
+  container.innerHTML = items.map((p, idx) => {
+    const btns = dayOpts.map(o =>
+      `<button class="btn-approve-pending px-2 py-1 rounded-md text-[10px] font-bold text-white transition-all ${o.cls}" data-idx="${idx}" data-days="${o.d}">${o.label}</button>`
+    ).join('');
+    return `
+      <div class="p-2.5 rounded-lg bg-slate-900/90 border border-amber-500/30 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-[11px]">
+        <div class="space-y-0.5">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="font-bold text-amber-300 font-mono text-xs">${escapeHtml(p.username)}</span>
+            <span class="text-slate-200">${escapeHtml(p.customer_name || p.username)}</span>
+            <span class="text-slate-400">📞 ${escapeHtml(p.phone || '-')}</span>
+            <span class="text-[10px] text-slate-400">🕒 ${escapeHtml(p.requested_at || '')}</span>
+          </div>
+          <div class="text-[10px] text-slate-400 font-mono">
+            เครื่อง: <span class="text-sky-300">${escapeHtml(p.machine_id)}</span> | MAC/IP: ${escapeHtml(p.mac_address || '-')} (${escapeHtml(p.lan_ip || p.public_ip || '-')})
+          </div>
+          ${p.quota_desc ? `<div class="text-[10px] text-amber-200/80">${escapeHtml(p.quota_desc)}</div>` : ''}
+        </div>
+        <div class="flex items-center gap-1 flex-wrap shrink-0">
+          ${btns}
+          <button class="btn-dismiss-pending px-2 py-1 rounded-md text-[10px] font-semibold bg-rose-500/20 hover:bg-rose-500/40 text-rose-300 border border-rose-500/30" data-idx="${idx}" title="ลบคำขอนี้">✕</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.btn-approve-pending').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const idx = parseInt(btn.getAttribute('data-idx') || '-1', 10);
+      const days = parseInt(btn.getAttribute('data-days') || '30', 10);
+      const p = items[idx];
+      if (!p) return;
+      const dayLabel = days >= 99999 ? 'ตลอดชีพ' : `${days} วัน`;
+      btn.disabled = true;
+      const oldTxt = btn.textContent;
+      btn.textContent = '...';
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        const r = await fetch('/api/admin/pending/approve', {
+          method: 'POST',
+          headers,
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            username: p.username,
+            machine_id: p.machine_id,
+            days: days,
+            customer_name: p.customer_name || p.username,
+            phone: p.phone || '',
+            password: p.password || '',
+            mac_address: p.mac_address || '',
+            lan_ip: p.lan_ip || ''
+          })
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          alert('อนุมัติไม่สำเร็จ: ' + (d.detail || 'เกิดข้อผิดพลาด'));
+          btn.disabled = false;
+          btn.textContent = oldTxt;
+          return;
+        }
+        alert(`✅ อนุมัติผู้ใช้ ${p.username} (${dayLabel}) เรียบร้อยแล้ว! เครื่องลูกค้าจะปลดล็อกอัตโนมัติทันที`);
+        await loadUsersList();
+      } catch (err) {
+        alert('เกิดข้อผิดพลาด: ' + err.message);
+        btn.disabled = false;
+        btn.textContent = oldTxt;
+      }
+    });
+  });
+
+  container.querySelectorAll('.btn-dismiss-pending').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const idx = parseInt(btn.getAttribute('data-idx') || '-1', 10);
+      const p = items[idx];
+      if (!p) return;
+      if (!confirm(`ต้องการลบคำขอของ ${p.username} ออกจากรายการรออนุมัติใช่ไหม?`)) return;
+      try {
+        const headers = {};
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        await fetch(`/api/admin/pending/${encodeURIComponent(p.username)}?mch=${encodeURIComponent(p.machine_id || '')}`, {
+          method: 'DELETE',
+          headers,
+          credentials: 'same-origin'
+        });
+        await loadUsersList();
+      } catch (err) {
+        alert('ลบคำขอไม่สำเร็จ: ' + err.message);
+      }
+    });
+  });
+}
+
+let adminPendingPollTimer = null;
+function startAdminPendingPolling() {
+  if (adminPendingPollTimer) return;
+  const pollOnce = async () => {
+    if (currentUserRole !== 'admin') return;
+    try {
+      const headers = {};
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      const r = await fetch('/api/admin/customers', { headers, credentials: 'same-origin' });
+      if (r.ok) {
+        const d = await r.json();
+        const cnt = (d.pending_requests || []).length;
+        updateAdminPendingBadge(cnt);
+        if (modalUsers && !modalUsers.classList.contains('hidden')) {
+          renderPendingRequestsPanel(d.pending_requests || []);
+        }
+      }
+    } catch (_) {}
+  };
+  pollOnce();
+  adminPendingPollTimer = setInterval(pollOnce, 20000);
 }
 
 if (adminUserSearch) {
@@ -1701,7 +1866,7 @@ if (btnSendEmailRequest) {
 
     try {
       btnSendEmailRequest.disabled = true;
-      btnSendEmailRequest.innerHTML = '<span>กำลังส่งข้อมูลเข้าอีเมล Admin...</span>';
+      btnSendEmailRequest.innerHTML = '<span>⚡ กำลังส่งคำขออนุมัติ...</span>';
 
       const res = await fetch('/api/license/request', {
         method: 'POST',
@@ -1720,7 +1885,7 @@ if (btnSendEmailRequest) {
       if (res.ok) {
         if (licActionAlert) {
           licActionAlert.className = 'p-3 rounded-xl text-xs bg-emerald-500/20 border border-emerald-500/40 text-emerald-300';
-          licActionAlert.innerHTML = `✅ <b>ส่งคำขอและสร้างบัญชีสำเร็จเรียบร้อย!</b><br>ระบบได้ส่งคำขอของผู้ใช้ <b>${username}</b> ไปยังอีเมล <b>mongkholkp001@gmail.com</b> เรียบร้อยแล้ว<br><div class="mt-2 text-amber-300 flex items-center gap-1.5"><span class="animate-spin text-sm">⏳</span> <span>กำลังรอผู้ดูแลระบบกดอนุมัติในอีเมล... (เมื่ออนุมัติแล้ว ระบบจะปลดล็อคเข้าใช้งานเป็น User ทันที)</span></div>`;
+          licActionAlert.innerHTML = `✅ <b>ส่งคำขอสำเร็จทันที!</b><br>ระบบแจ้งเตือนเข้าหน้าแอดมินและส่งอีเมลไปยัง <b>mongkholkp001@gmail.com</b> สำหรับผู้ใช้ <b>${username}</b> เรียบร้อยแล้ว<br><div class="mt-2 text-amber-300 flex items-center gap-1.5"><span class="animate-spin text-sm">⏳</span> <span>กำลังรอผู้ดูแลระบบกดอนุมัติ... (เมื่ออนุมัติแล้ว ระบบจะปลดล็อคเข้าใช้งานอัตโนมัติทันที)</span></div>`;
           licActionAlert.classList.remove('hidden');
         }
         btnSendEmailRequest.innerHTML = '⏳ <span>รอผู้ดูแลระบบกดอนุมัติในอีเมล...</span>';
