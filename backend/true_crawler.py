@@ -37,6 +37,7 @@ class TrueCrawler:
         self.stop_requested = False
         self.last_screenshot_bytes: Optional[bytes] = None
         self.lock = threading.Lock()
+        self.consecutive_errors: int = 0
 
     def log(self, msg: str):
         if self.log_callback:
@@ -110,97 +111,234 @@ class TrueCrawler:
         )
 
         self.driver.set_page_load_timeout(60)
-        self.driver.implicitly_wait(3)
+        self.driver.implicitly_wait(0)
 
-    def handle_popups_and_errors(self) -> bool:
+    def _is_session_expired_text(self, txt: str) -> bool:
+        low = (txt or "").lower()
+        return any(k in low for k in [
+            "หมดอายุ", "session", "token", "unauthorized", "401",
+            "เข้าสู่ระบบใหม่", "login", "กรุณาลงชื่อเข้าใช้"
+        ])
+
+    def dismiss_true_popups(self, max_passes: int = 3) -> Tuple[bool, str]:
+        """
+        Universal TrueCorp popup/modal/alert hunter & dismisser
+        (MUI Dialog/Modal/Backdrop, Emotion CSS, SweetAlert2, div/span/button + React Fiber onClick).
+        Returns (was_dismissed: bool, captured_popup_text: str).
+        """
         if not self.driver:
-            return False
-        handled = False
+            return False, ""
 
-        # 1. Native Alert
-        try:
-            alert = self.driver.switch_to.alert
-            alert.accept()
-            time.sleep(0.4)
-            handled = True
-        except Exception:
-            pass
+        any_handled = False
+        captured_texts: List[str] = []
 
-        # 2. Advanced JavaScript Modal & SweetAlert & Dialog Dismiss
-        try:
-            dismissed = self.driver.execute_script("""
-                let clicked = false;
-                // A. SweetAlert2 / Swal confirm buttons
-                const swalButtons = document.querySelectorAll('.swal2-confirm, .swal2-actions button, button.swal2-styled');
-                for (const b of swalButtons) {
-                    if (b.offsetParent !== null || b.offsetHeight > 0) {
-                        b.click();
-                        return true;
-                    }
-                }
+        for _ in range(max_passes):
+            pass_handled = False
 
-                // B. Any button with Confirm / OK / ตกลง inside modal or when error popup is visible
-                const bodyText = document.body ? (document.body.innerText || '') : '';
-                const hasErrorText = bodyText.includes('ขออภัย') || 
-                                     bodyText.includes('ไม่สามารถดำเนินการได้') || 
-                                     bodyText.includes('กรุณาลองทำรายการใหม่อีกครั้ง') ||
-                                     bodyText.includes('เกิดข้อผิดพลาด') ||
-                                     bodyText.includes('Error');
-
-                const candidateButtons = Array.from(document.querySelectorAll(
-                    'button, [role="button"], a.btn, div.btn, span.btn, .modal button, [class*="dialog"] button, [class*="modal"] button'
-                ));
-
-                for (const btn of candidateButtons) {
-                    const txt = (btn.innerText || btn.textContent || '').trim();
-                    const isConfirmLabel = ['ตกลง', 'OK', 'ok', 'ปิด', 'รับทราบ', 'ลองใหม่อีกครั้ง', 'ยืนยัน', 'Close'].includes(txt);
-                    const insideModal = btn.closest('.modal, [role="dialog"], .swal2-popup, .swal2-container, .popup, [class*="modal"], [class*="dialog"]');
-
-                    if (isConfirmLabel && (insideModal || hasErrorText)) {
-                        btn.click();
-                        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
-                        return true;
-                    }
-                }
-                return false;
-            """)
-            if dismissed:
-                time.sleep(0.6)
-                handled = True
-        except Exception:
-            pass
-
-        # 3. XPath fallback for Modal Buttons
-        if not handled:
+            # 1. Native JS Alert / Confirm
             try:
-                confirm_xpath = (
-                    "//div[contains(@class, 'modal') or contains(@class, 'dialog') or contains(@role, 'dialog') or contains(@class, 'swal')]"
-                    "//*[self::button or self::a or @role='button'][contains(., 'ตกลง') or contains(., 'OK') or contains(., 'ปิด') or contains(., 'รับทราบ') or contains(., 'ลองใหม่อีกครั้ง')]"
-                )
-                btns = self.driver.find_elements(By.XPATH, confirm_xpath)
-                for b in btns:
-                    if b.is_displayed():
-                        self.driver.execute_script("arguments[0].click();", b)
-                        time.sleep(0.6)
-                        handled = True
-                        break
+                alert = self.driver.switch_to.alert
+                atxt = (alert.text or "").strip()
+                if atxt:
+                    captured_texts.append(atxt)
+                alert.accept()
+                time.sleep(0.35)
+                any_handled = True
+                pass_handled = True
+                continue
             except Exception:
                 pass
 
-        # 4. Refresh button on error text
+            # 2. Deep JS scan: MUI Dialog/Modal/Backdrop, SweetAlert2, Role Dialog,
+            #    and ANY visible button/div/span/a labeled ตกลง / OK / ปิด / ลองใหม่อีกครั้ง
+            try:
+                res = self.driver.execute_script("""
+                    const triggerClick = (el) => {
+                        if (!el) return false;
+                        try { el.scrollIntoView({block: 'center', inline: 'center'}); } catch(e) {}
+                        try { el.click(); } catch(e) {}
+                        try {
+                            el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+                            el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+                            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                        } catch(e) {}
+                        // React Fiber onClick trigger (essential for TrueCorp Next.js / MUI components)
+                        for (const k in el) {
+                            if (k.startsWith('__reactProps') && el[k] && typeof el[k].onClick === 'function') {
+                                try {
+                                    el[k].onClick({
+                                        stopPropagation: () => {},
+                                        preventDefault: () => {},
+                                        target: el,
+                                        currentTarget: el
+                                    });
+                                } catch(e) {}
+                            }
+                        }
+                        return true;
+                    };
+
+                    const isVisible = (el) => {
+                        if (!el) return false;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 4 && r.height > 4;
+                    };
+
+                    // A. SweetAlert2
+                    const swalBtn = document.querySelector('.swal2-confirm, .swal2-actions button, button.swal2-styled');
+                    if (swalBtn && isVisible(swalBtn)) {
+                        const popup = document.querySelector('.swal2-popup');
+                        const txt = popup ? (popup.innerText || '').trim().slice(0, 220) : 'SweetAlert Popup';
+                        triggerClick(swalBtn);
+                        return { handled: true, text: txt };
+                    }
+
+                    // B. Detect open modal/dialog/overlay containers (MUI / Emotion / Generic)
+                    const modalSelectors = [
+                        '[role="dialog"]',
+                        '[role="alertdialog"]',
+                        '.MuiDialog-root',
+                        '.MuiModal-root',
+                        '.MuiDialog-paper',
+                        '[class*="modal" i]',
+                        '[class*="dialog" i]',
+                        '[class*="popup" i]',
+                        '[role="presentation"]'
+                    ];
+                    const openModals = [];
+                    for (const sel of modalSelectors) {
+                        for (const el of document.querySelectorAll(sel)) {
+                            if (isVisible(el)) {
+                                const t = (el.innerText || '').trim();
+                                if (t.length > 0) openModals.push(el);
+                            }
+                        }
+                    }
+
+                    const exactConfirmLabels = new Set([
+                        'ตกลง', 'ok', 'ปิด', 'รับทราบ', 'ลองใหม่อีกครั้ง', 'ลองใหม่',
+                        'ยืนยัน', 'close', 'retry', 'รับทราบ / ปิด'
+                    ]);
+
+                    const bodyText = document.body ? (document.body.innerText || '') : '';
+                    const hasErrorKeywords = [
+                        'ขออภัย', 'ไม่สามารถดำเนินการได้', 'ไม่สามารถดำเนินการ',
+                        'กรุณาลองทำรายการใหม่อีกครั้ง', 'กรุณาลองใหม่อีกครั้ง',
+                        'เกิดข้อผิดพลาด', 'ระบบขัดข้อง', 'ไม่สามารถเชื่อมต่อ',
+                        'ทำรายการไม่สำเร็จ', 'หมดอายุ', 'Session', 'Error', 'error', 'timeout'
+                    ].some(k => bodyText.includes(k));
+
+                    // C. Search inside open modals FIRST (handles <button>, <div>, <span>, <a>, <p>)
+                    for (const modal of openModals) {
+                        const modalTxt = (modal.innerText || '').trim();
+                        const clickables = Array.from(modal.querySelectorAll(
+                            'button, [role="button"], a, div, span, p'
+                        ));
+                        for (const el of clickables) {
+                            if (!isVisible(el)) continue;
+                            const t = (el.innerText || el.textContent || '').trim();
+                            const tLow = t.toLowerCase();
+                            if (t.length > 0 && t.length <= 28 && (exactConfirmLabels.has(tLow) || t === 'ตกลง' || tLow === 'ok')) {
+                                const target = el.closest('button, [role="button"], a') || el;
+                                triggerClick(target);
+                                return { handled: true, text: modalTxt.slice(0, 220) };
+                            }
+                        }
+                        const actionBtn = modal.querySelector('.MuiDialogActions-root button, button[aria-label*="close" i], button[aria-label*="ปิด"], svg[data-testid="CloseIcon"]');
+                        if (actionBtn && isVisible(actionBtn)) {
+                            const target = actionBtn.closest('button, [role="button"]') || actionBtn;
+                            triggerClick(target);
+                            return { handled: true, text: modalTxt.slice(0, 220) };
+                        }
+                    }
+
+                    // D. Global search when error keywords are visible on page (covers custom React portals)
+                    if (hasErrorKeywords) {
+                        const allEls = Array.from(document.querySelectorAll('button, [role="button"], a, div, span'));
+                        for (const el of allEls) {
+                            if (!isVisible(el)) continue;
+                            if (el.children.length > 2) continue;
+                            const t = (el.innerText || el.textContent || '').trim();
+                            const tLow = t.toLowerCase();
+                            if (t.length > 0 && t.length <= 24 && (exactConfirmLabels.has(tLow) || t === 'ตกลง')) {
+                                const target = el.closest('button, [role="button"], a') || el;
+                                triggerClick(target);
+                                return { handled: true, text: bodyText.slice(0, 220) };
+                            }
+                        }
+                    }
+
+                    // E. Stuck MUI backdrop blocking clicks
+                    const backdrop = document.querySelector('.MuiBackdrop-root');
+                    if (backdrop && isVisible(backdrop)) {
+                        triggerClick(backdrop);
+                        return { handled: true, text: 'MuiBackdrop Overlay' };
+                    }
+
+                    return { handled: false, text: '' };
+                """)
+                if isinstance(res, dict) and res.get("handled"):
+                    txt = str(res.get("text") or "").strip().replace("\n", " ")
+                    if txt:
+                        captured_texts.append(txt[:180])
+                    any_handled = True
+                    pass_handled = True
+                    time.sleep(0.45)
+                    # Press Escape as extra safety if a stubborn MUI modal remains
+                    try:
+                        has_still = self.driver.execute_script(
+                            'return !!document.querySelector(\'[role="dialog"], .MuiDialog-root, .swal2-container\');'
+                        )
+                        if has_still:
+                            ActionChains(self.driver).send_keys(Keys.ESCAPE).perform()
+                            time.sleep(0.3)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            # 3. Selenium XPath fallback (handles native browser click requirements)
+            if not pass_handled:
+                try:
+                    xpath = (
+                        "//*[self::button or self::a or @role='button' or self::div or self::span]"
+                        "[normalize-space(.)='ตกลง' or normalize-space(.)='OK' or normalize-space(.)='ลองใหม่อีกครั้ง']"
+                    )
+                    for el in self.driver.find_elements(By.XPATH, xpath):
+                        if el.is_displayed():
+                            try:
+                                el.click()
+                            except Exception:
+                                self.driver.execute_script("arguments[0].click();", el)
+                            captured_texts.append("Popup Button (ตกลง/OK)")
+                            any_handled = True
+                            pass_handled = True
+                            time.sleep(0.45)
+                            break
+                except Exception:
+                    pass
+
+            if not pass_handled:
+                break
+
+        return any_handled, " | ".join(captured_texts)
+
+    def handle_popups_and_errors(self) -> bool:
+        handled, _ = self.dismiss_true_popups(max_passes=3)
         try:
             refresh_btns = self.driver.find_elements(By.XPATH, "//button[contains(., 'Refresh') or contains(., 'รีเฟรช') or .//svg[@data-testid='RefreshIcon']]")
             for r_btn in refresh_btns:
                 if r_btn.is_displayed():
                     body_sub = self.driver.find_element(By.TAG_NAME, "body").text
-                    if any(k in body_sub for k in ["ข้อผิดพลาด", "ไม่สามารถดึงข้อมูล", "โหลดข้อมูลไม่สำเร็จ", "กรุณารองใหม่อีกครั้ง", "error"]):
+                    if any(k in body_sub for k in ["ข้อผิดพลาด", "ไม่สามารถดึงข้อมูล", "โหลดข้อมูลไม่สำเร็จ", "กรุณาลองใหม่อีกครั้ง", "error"]):
                         self.driver.execute_script("arguments[0].click();", r_btn)
                         time.sleep(1.2)
                         handled = True
                         break
         except Exception:
             pass
-
         return handled
 
     def perform_login(self) -> bool:
@@ -411,6 +549,90 @@ class TrueCrawler:
 
         return all_phones, active_phones, phone_status
 
+    def _reset_xhr_tracker(self):
+        """Installs/resets XHR & fetch tracker so TrueCorp verify-detail waits until APIs truly finish."""
+        try:
+            self.driver.execute_script("""
+                if (!window.__trueXhrHooked) {
+                    window.__trueXhrHooked = true;
+                    window.__truePending = 0;
+                    window.__trueCompleted = 0;
+                    const origSend = XMLHttpRequest.prototype.send;
+                    XMLHttpRequest.prototype.send = function() {
+                        window.__truePending++;
+                        this.addEventListener('loadend', () => {
+                            window.__truePending = Math.max(0, window.__truePending - 1);
+                            window.__trueCompleted++;
+                        });
+                        return origSend.apply(this, arguments);
+                    };
+                    if (window.fetch) {
+                        const origFetch = window.fetch;
+                        window.fetch = function() {
+                            window.__truePending++;
+                            return origFetch.apply(this, arguments).finally(() => {
+                                window.__truePending = Math.max(0, window.__truePending - 1);
+                                window.__trueCompleted++;
+                            });
+                        };
+                    }
+                }
+                window.__truePending = 0;
+                window.__trueCompleted = 0;
+            """)
+        except Exception:
+            pass
+
+    def _get_xhr_state(self) -> Tuple[int, int]:
+        try:
+            res = self.driver.execute_script("return [window.__truePending || 0, window.__trueCompleted || 0];")
+            if isinstance(res, list) and len(res) == 2:
+                return int(res[0]), int(res[1])
+        except Exception:
+            pass
+        return 0, 0
+
+    def _ensure_on_preverify(self, force_reload: bool = False):
+        """Ensures TrueCorp browser is cleanly on /pre-verify/ with zero blocking popups."""
+        dismissed, ptxt = self.dismiss_true_popups(max_passes=3)
+        if dismissed:
+            self.log(f"🧹 ปิด popup ค้างบนหน้าทรูก่อนค้นหา ({ptxt[:90]})")
+            if self._is_session_expired_text(ptxt):
+                self.perform_login()
+                return
+
+        try:
+            curr = self.driver.current_url.lower()
+        except Exception:
+            self.recover_driver_session()
+            return
+
+        if "login" in curr or "signin" in curr:
+            self.perform_login()
+            return
+
+        if not force_reload and "verify-detail" in curr:
+            try:
+                backs = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
+                if backs and backs[0].is_displayed():
+                    self.driver.execute_script("arguments[0].click();", backs[0])
+                    for _ in range(15):
+                        u_now = self.driver.current_url.lower()
+                        if "verify-detail" not in u_now and "pre-verify" in u_now:
+                            break
+                        time.sleep(0.2)
+            except Exception:
+                pass
+
+        curr = self.driver.current_url.lower()
+        if force_reload or "pre-verify" not in curr or "verify-detail" in curr:
+            target_url = f"{TRUE_PREVERIFY_URL}?_r={int(time.time()*1000)}" if force_reload else TRUE_PREVERIFY_URL
+            self.driver.get(target_url)
+            time.sleep(0.9)
+            self.dismiss_true_popups(max_passes=2)
+            if "login" in self.driver.current_url.lower():
+                self.perform_login()
+
     def search_one(self, cid: str) -> Dict[str, any]:
         cid_str = str(cid).strip()
         clean_cid = str(cid).replace("-", "").strip()
@@ -433,31 +655,23 @@ class TrueCrawler:
             if self.stop_requested:
                 break
             try:
-                # 1. ย้อนกลับสู่หน้าตรวจสอบหากอยู่ที่หน้าผลลัพธ์เดิม
-                if "verify-detail" in self.driver.current_url:
-                    try:
-                        back = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
-                        if back:
-                            self.driver.execute_script("arguments[0].click();", back[0])
-                            time.sleep(0.4)
-                    except Exception:
-                        pass
+                # Checkpoint 1: Ensure cleanly on /pre-verify/ with zero popups
+                self._ensure_on_preverify(force_reload=(attempt > 1))
 
-                if "pre-verify" not in self.driver.current_url or "verify-detail" in self.driver.current_url:
-                    if "login" in self.driver.current_url:
-                        self.perform_login()
-                    else:
-                        self.driver.get(TRUE_PREVERIFY_URL)
-                        time.sleep(0.8)
-
-                self.handle_popups_and_errors()
-
-                # 2. รอช่องกรอกเลขและปุ่มตรวจสอบ
+                # 2. Wait for input & submit button
                 wait = WebDriverWait(self.driver, 12)
                 inp = wait.until(EC.presence_of_element_located((By.ID, "input_card_number")))
-                btn = self.driver.find_element(By.ID, "button_submit_step")
+                btn = wait.until(EC.presence_of_element_located((By.ID, "button_submit_step")))
 
-                inp.click()
+                # Dismiss any late popup right before interacting with input
+                self.dismiss_true_popups(max_passes=2)
+
+                try:
+                    inp.click()
+                except Exception:
+                    self.dismiss_true_popups(max_passes=3)
+                    self.driver.execute_script("arguments[0].focus(); arguments[0].click();", inp)
+
                 inp.send_keys(Keys.CONTROL, "a")
                 inp.send_keys(Keys.BACKSPACE)
                 time.sleep(0.1)
@@ -465,41 +679,109 @@ class TrueCrawler:
                 for ch in clean_cid:
                     inp.send_keys(ch)
                     time.sleep(0.01)
-                time.sleep(0.3)
+                time.sleep(0.25)
 
+                self._reset_xhr_tracker()
                 try:
                     btn.click()
                 except Exception:
+                    self.dismiss_true_popups(max_passes=2)
                     self.driver.execute_script("arguments[0].click();", btn)
 
-                # 3. รอเปลี่ยนหน้าไปยัง verify-detail
+                # Checkpoint 2: Poll for /verify-detail/ while actively hunting & closing any error popup
                 reached_detail = False
-                for _ in range(30):
+                poll_end = time.time() + 12.0
+                while time.time() < poll_end:
                     if self.stop_requested:
                         break
-                    if "verify-detail" in self.driver.current_url:
+                    curr_u = self.driver.current_url.lower()
+                    if "login" in curr_u or "signin" in curr_u:
+                        raise RuntimeError("เซสชันทรูหลุดกลับหน้าล็อกอิน")
+
+                    pop_hit, pop_txt = self.dismiss_true_popups(max_passes=2)
+                    if pop_hit:
+                        self.log(f"⚠️ เว็บทรูขึ้น popup แจ้งเตือน ({pop_txt[:110]}) -> กดปิด 'ตกลง' แล้ว กำลังค้นหาเลข {cid_str} ซ้ำ...")
+                        if self._is_session_expired_text(pop_txt):
+                            self.perform_login()
+                        raise RuntimeError(f"พบ popup แจ้งเตือนจากเว็บทรู: {pop_txt[:100]}")
+
+                    if "verify-detail" in curr_u:
                         reached_detail = True
                         break
+                    time.sleep(0.25)
 
-                    # เช็คแจ้งเตือนข้อผิดพลาด
-                    errs = self.driver.find_elements(By.XPATH, "//button[contains(., 'ตกลง')]")
-                    if errs and any(e.is_displayed() for e in errs):
-                        for e in errs:
-                            try: e.click()
-                            except: pass
-                        time.sleep(1)
-                        raise RuntimeError("ตรวจพบแจ้งเตือนระบบไม่สามารถดำเนินการได้ กำลังค้นหาซ้ำ...")
+                if not reached_detail:
+                    pop_hit, pop_txt = self.dismiss_true_popups(max_passes=3)
+                    if pop_hit:
+                        self.log(f"⚠️ เว็บทรูขึ้น popup ({pop_txt[:110]}) -> กดปิด 'ตกลง' แล้ว กำลังลองใหม่...")
+                    raise RuntimeError(f"ไม่เปลี่ยนหน้าไปยังผลลัพธ์ verify-detail ({pop_txt[:80] or 'timeout'})")
 
-                    time.sleep(0.3)
+                # Checkpoint 3: Wait for verify-detail API & real table rows (td.css-m4pq8k) to finish loading
+                # while continuously catching any error popup that pops up during loading!
+                detail_start = time.time()
+                detail_ready_end = detail_start + 15.0
+                empty_after_api = None
+                while time.time() < detail_ready_end:
+                    if self.stop_requested:
+                        break
+                    pop_hit, pop_txt = self.dismiss_true_popups(max_passes=2)
+                    if pop_hit:
+                        self.log(f"⚠️ เว็บทรูขึ้น popup ในหน้าผลลัพธ์ ({pop_txt[:110]}) -> กดปิด 'ตกลง' แล้ว กำลังค้นหาเลข {cid_str} ซ้ำ...")
+                        if self._is_session_expired_text(pop_txt):
+                            self.perform_login()
+                        raise RuntimeError(f"พบ popup ในหน้าผลลัพธ์: {pop_txt[:100]}")
 
-                time.sleep(1.0)
+                    pending, completed = self._get_xhr_state()
+                    try:
+                        dom_st = self.driver.execute_script("""
+                            return {
+                                tds: document.querySelectorAll('td.css-m4pq8k, td[class*="css-m4pq8k"]').length,
+                                trs: document.querySelectorAll('tr').length,
+                                spin: document.querySelectorAll('.MuiCircularProgress-root, [role="progressbar"]').length
+                            };
+                        """)
+                    except Exception:
+                        dom_st = {"tds": 0, "trs": 0, "spin": 0}
 
-                # 4. คลิกลูกศรลงทั้งหมดเพื่อกางตารางข้อมูลย่อย (React Fiber onClick)
+                    tds_cnt = int(dom_st.get("tds", 0))
+                    trs_cnt = int(dom_st.get("trs", 0))
+                    spin_cnt = int(dom_st.get("spin", 0))
+
+                    if pending > 0 or spin_cnt > 0:
+                        empty_after_api = None
+                        time.sleep(0.25)
+                        continue
+
+                    # Real data rows arrived and all API calls finished!
+                    if (tds_cnt > 0 or trs_cnt > 4) and (time.time() - detail_start >= 0.8):
+                        time.sleep(0.45)
+                        break
+
+                    # No data rows yet: wait safely until API definitely completed + DOM settle
+                    now = time.time()
+                    if empty_after_api is None:
+                        empty_after_api = now
+                    req_wait = 1.2 if completed > 0 else 4.5
+                    if (now - empty_after_api >= req_wait) and (now - detail_start >= 2.2):
+                        break
+                    time.sleep(0.25)
+
+                # Check once more for delayed popup or inline section error + Refresh button
+                pop_hit, pop_txt = self.dismiss_true_popups(max_passes=2)
+                if pop_hit:
+                    self.log(f"⚠️ เว็บทรูขึ้น popup ระหว่างโหลดตาราง ({pop_txt[:110]}) -> กดปิด 'ตกลง' แล้ว กำลังค้นหาเลข {cid_str} ซ้ำ...")
+                    raise RuntimeError(f"พบ popup ระหว่างโหลดตาราง: {pop_txt[:100]}")
+                self.handle_popups_and_errors()
+
+                # Checkpoint 4: Expand all sub-tables (React Fiber onClick) & verify no popup blocked it
                 self.click_all_down_arrows()
-                time.sleep(1.2)
+                pop_hit_after, pop_txt_after = self.dismiss_true_popups(max_passes=2)
+                if pop_hit_after:
+                    self.log(f"⚠️ ปิด popup หลังขยายตารางทรู ({pop_txt_after[:100]})")
+                time.sleep(1.0)
                 self.capture_screen()
 
-                # 5. กวาดข้อมูลเบอร์โทรศัพท์ทั้งหมด
+                # 5. Extract all phone numbers
                 all_ph, active_ph, status_map = self.extract_phone_numbers(current_cid=cid_str)
 
                 total_count = len(all_ph)
@@ -511,12 +793,16 @@ class TrueCrawler:
 
                 status_desc = "สำเร็จ" if total_count > 0 else "ไม่พบข้อมูล"
 
-                # 6. ย้อนกลับสู่หน้าตรวจสอบสำหรับเลขถัดไป
+                # Checkpoint 5: Clean success -> reset consecutive error counter & navigate back cleanly
+                self.consecutive_errors = 0
                 try:
                     back = self.driver.find_elements(By.XPATH, "//button[contains(., 'กลับสู่หน้าตรวจสอบ')]")
-                    if back:
+                    if back and back[0].is_displayed():
                         self.driver.execute_script("arguments[0].click();", back[0])
-                        time.sleep(0.3)
+                        for _ in range(12):
+                            if "verify-detail" not in self.driver.current_url.lower():
+                                break
+                            time.sleep(0.2)
                 except Exception:
                     pass
 
@@ -533,15 +819,41 @@ class TrueCrawler:
                     "phones": all_str
                 }
             except Exception as e:
-                self.log(f"⚠️ ข้อผิดพลาดตรวจสอบทรู เลข {cid_str} (รอบ {attempt}): {e}")
+                self.log(f"⚠️ ข้อผิดพลาดตรวจสอบทรู เลข {cid_str} (รอบ {attempt}/3): {e}")
+                try:
+                    self.dismiss_true_popups(max_passes=3)
+                except Exception:
+                    pass
+
                 if attempt < 3:
                     try:
-                        self.handle_popups_and_errors()
-                        self.driver.get(TRUE_PREVERIFY_URL)
-                        time.sleep(1.2)
+                        curr_err_url = (self.driver.current_url or "").lower() if self.driver else ""
+                        if attempt == 2 or self.consecutive_errors >= 1 or "login" in curr_err_url:
+                            self.log("🔄 ปิด popup และล็อกอิน TrueCorp ใหม่อัตโนมัติเพื่อล้างสถานะที่ค้าง...")
+                            if not self.perform_login():
+                                self.recover_driver_session()
+                        else:
+                            self._ensure_on_preverify(force_reload=True)
+                        time.sleep(1.0)
                     except Exception:
-                        pass
+                        try:
+                            self.recover_driver_session()
+                        except Exception:
+                            pass
                 else:
+                    self.consecutive_errors += 1
+                    if self.consecutive_errors >= 2:
+                        self.log("🔄 เว็บทรูเกิดข้อผิดพลาดต่อเนื่อง — รีสตาร์ทเบราว์เซอร์และเชื่อมต่อใหม่สำหรับเลขถัดไป!")
+                        try:
+                            self.recover_driver_session()
+                        except Exception:
+                            pass
+                        self.consecutive_errors = 0
+                    else:
+                        try:
+                            self._ensure_on_preverify(force_reload=True)
+                        except Exception:
+                            pass
                     return {
                         "cid": cid_str,
                         "status": "ไม่พบข้อมูล",
@@ -553,7 +865,6 @@ class TrueCrawler:
                         "count": 0,
                         "phones": "-"
                     }
-
     def close(self):
         if self.driver:
             try:

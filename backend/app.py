@@ -1711,7 +1711,7 @@ async def api_force_reset():
         "stopped_count": cnt
     }
 
-APP_VERSION = "2026.12.01.5"
+APP_VERSION = "2026.12.01.6"
 
 @app.get("/api/client/version")
 async def api_client_version():
