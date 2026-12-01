@@ -259,8 +259,12 @@ def _get_live_verified_license_status(request: Optional[Request] = None, force_r
         )
         if r.status_code == 200:
             data = r.json()
+            resp_user = str(data.get("username") or data.get("customer") or "").strip().lower()
+            local_cust = str(cust or "").strip().lower()
+            same_user = (not local_cust) or (not resp_user) or (resp_user == local_cust)
+
             # 1. Admin disabled/revoked this user -> IMMEDIATELY BLOCK!
-            if data.get("revoked") or data.get("disabled"):
+            if (data.get("revoked") or data.get("disabled")) and same_user:
                 revoked_res = {
                     "valid": False,
                     "status": "REVOKED",
@@ -277,13 +281,16 @@ def _get_live_verified_license_status(request: Optional[Request] = None, force_r
                 _live_status_cache["data"] = revoked_res
                 return revoked_res
 
-            # 2. Central server approved (auto-recover after .exe update OR refresh extended expiry!)
+            # 2. Central server approved:
+            #    - If local license is missing/invalid -> auto-recover seamlessly!
+            #    - If local license is already valid -> only overwrite if same user (never replace Admin key with old test user)
             if data.get("approved") and data.get("license_key"):
-                saved = save_and_activate_license(data["license_key"])
-                if saved.get("valid"):
-                    _live_status_cache["ts"] = now
-                    _live_status_cache["data"] = saved
-                    return saved
+                if (not lic.get("valid")) or same_user:
+                    saved = save_and_activate_license(data["license_key"])
+                    if saved.get("valid"):
+                        _live_status_cache["ts"] = now
+                        _live_status_cache["data"] = saved
+                        return saved
     except Exception:
         pass
 
@@ -1335,7 +1342,7 @@ async def api_force_reset():
         "stopped_count": cnt
     }
 
-APP_VERSION = "2026.12.01.1"
+APP_VERSION = "2026.12.01.2"
 
 @app.get("/api/client/version")
 async def api_client_version():
