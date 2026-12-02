@@ -248,6 +248,28 @@ class SiamchaiCrawler:
 
         return False
 
+    def _has_login_form(self) -> bool:
+        try:
+            u = self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user')
+            p = self.driver.find_elements(By.CSS_SELECTOR, '#pass, input#pass, input[type="password"]')
+            return bool(u and p and any(el.is_displayed() for el in p))
+        except Exception:
+            return False
+
+    def _wait_for_login_or_dashboard(self, timeout: float = 12.0) -> str:
+        """Waits until either the login form appears ('LOGIN_FORM') or dashboard is logged in ('LOGGED_IN')."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.stop_requested:
+                return "STOP"
+            if self._has_login_form():
+                return "LOGIN_FORM"
+            if not self.is_session_expired_or_logged_out():
+                return "LOGGED_IN"
+            self.dismiss_popups(timeout=0.5)
+            time.sleep(0.35)
+        return "TIMEOUT"
+
     def ensure_login_and_inspection(self, force_relogin: bool = False):
         try:
             if not self.driver:
@@ -256,25 +278,46 @@ class SiamchaiCrawler:
 
             if force_relogin or self.is_session_expired_or_logged_out():
                 for attempt in range(1, 4):
-                    self.dismiss_popups(timeout=1.5)
-                    # Always open fresh root LOGIN_URL so Siamchai issues a brand-new session token!
-                    if not self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user'):
-                        self.driver.get(LOGIN_URL)
-                        time.sleep(2.2)
-                        self.dismiss_popups(timeout=1.5)
+                    if self.stop_requested:
+                        return False
+                    self.dismiss_popups(timeout=1.2)
+                    if not force_relogin and not self.is_session_expired_or_logged_out():
+                        break
 
-                    if self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user'):
+                    state = self._wait_for_login_or_dashboard(timeout=5.0)
+                    if state == "LOGGED_IN" and not force_relogin:
+                        break
+                    if state != "LOGIN_FORM":
+                        self.driver.get(LOGIN_URL)
+                        state = self._wait_for_login_or_dashboard(timeout=10.0)
+
+                    if state == "LOGGED_IN":
+                        break
+                    if state == "LOGIN_FORM":
                         self.perform_login_step()
-                        time.sleep(3.2)
+                        # Wait up to 12s for slow Siamchai login redirect to complete!
+                        after_end = time.time() + 12.0
+                        while time.time() < after_end:
+                            if not self.is_session_expired_or_logged_out():
+                                break
+                            body_t = ""
+                            try:
+                                body_t = self.driver.find_element(By.TAG_NAME, "body").text or ""
+                            except Exception:
+                                pass
+                            if "ขาดการติดต่อนานเกินไป" in body_t or "ไม่ถูกต้อง" in body_t:
+                                self.dismiss_popups(timeout=1.5)
+                                break
+                            time.sleep(0.4)
 
                     if not self.is_session_expired_or_logged_out():
                         break
 
-                    # If timeout popup still appeared, click ตกลง and retry on the fresh signin page
-                    self.dismiss_popups(timeout=2)
-                    time.sleep(1.5)
+                    # Dismiss timeout popup so Siamchai redirects to a fresh signin token
+                    self.dismiss_popups(timeout=2.0)
+                    time.sleep(1.2)
 
-            self.dismiss_popups(timeout=2)
+            self.dismiss_popups(timeout=2.0)
             self.ensure_inspection_page()
             return True
         except Exception as e:
@@ -351,7 +394,7 @@ class SiamchaiCrawler:
     def perform_login_step(self):
         self.dismiss_popups(1.0)
         wait = WebDriverWait(self.driver, 12)
-        u_in = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, '#user, input#user, input[type="text"]')))
+        u_in = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, '#user, input#user')))
         p_in = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, '#pass, input#pass, input[type="password"]')))
 
         u_in.click()
@@ -439,29 +482,66 @@ class SiamchaiCrawler:
         self.create_driver()
         self.log("กำลังเปิดหน้า Login สยามชัย...")
         self.driver.get(LOGIN_URL)
-        time.sleep(2.5)
-        self.dismiss_popups(timeout=1.5)
+        self._wait_for_login_or_dashboard(timeout=12.0)
+        self.dismiss_popups(timeout=1.2)
 
         for attempt in range(1, 4):
+            if self.stop_requested:
+                return
+            # Check FIRST if already logged in (prevents crashing on #pass when slow Round 1 already succeeded!)
+            if not self.is_session_expired_or_logged_out():
+                break
+
             if attempt == 1:
                 self.log(f"เข้าสู่ระบบสยามชัยด้วยรหัส {self.username}...")
             else:
                 self.log(f"กำลังเชื่อมต่อเซสชันสยามชัยรอบที่ {attempt}...")
 
-            if not self.driver.find_elements(By.CSS_SELECTOR, '#user, input#user'):
-                self.driver.get(LOGIN_URL)
-                time.sleep(2.2)
-                self.dismiss_popups(timeout=1.5)
+            try:
+                state = self._wait_for_login_or_dashboard(timeout=6.0)
+                if state == "LOGGED_IN":
+                    break
+                if state != "LOGIN_FORM":
+                    self.driver.delete_all_cookies()
+                    self.driver.get(LOGIN_URL)
+                    state = self._wait_for_login_or_dashboard(timeout=12.0)
 
-            self.perform_login_step()
-            time.sleep(3.2)
+                if state == "LOGGED_IN":
+                    break
+                if state == "LOGIN_FORM":
+                    self.perform_login_step()
+                    # Patiently wait up to 12s for Siamchai login redirect instead of cutting off at 3.2s!
+                    after_end = time.time() + 12.0
+                    while time.time() < after_end:
+                        if self.stop_requested:
+                            return
+                        if not self.is_session_expired_or_logged_out():
+                            break
+                        body_t = ""
+                        try:
+                            body_t = self.driver.find_element(By.TAG_NAME, "body").text or ""
+                        except Exception:
+                            pass
+                        if "ขาดการติดต่อนานเกินไป" in body_t or "ไม่ถูกต้อง" in body_t:
+                            self.dismiss_popups(timeout=1.5)
+                            break
+                        time.sleep(0.4)
+            except Exception as e:
+                self.log(f"⚠️ สยามชัยล็อกอินรอบ {attempt} ล่าช้า กำลังลองเชื่อมต่อใหม่...")
+                try:
+                    self.dismiss_popups(timeout=1.5)
+                except Exception:
+                    pass
 
             if not self.is_session_expired_or_logged_out():
                 break
 
             # Dismiss "ขาดการติดต่อนานเกินไป" dialog so Siamchai redirects to a fresh signin token
-            self.dismiss_popups(timeout=2.5)
-            time.sleep(2.0)
+            self.dismiss_popups(timeout=2.0)
+            time.sleep(1.5)
+
+        if self.is_session_expired_or_logged_out():
+            raise RuntimeError("ไม่สามารถเข้าสู่ระบบสยามชัยได้ (เว็บสยามชัยอาจตอบสนองช้าหรือเซสชันถูกตัด) กรุณากดเริ่มค้นหาใหม่อีกครั้ง")
 
         # Dismiss confidentiality notice ("ห้ามเปิดเผยข้อมูล...") and navigate to inspection page
         self.dismiss_popups(timeout=2.0)

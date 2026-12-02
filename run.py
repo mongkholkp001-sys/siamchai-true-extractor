@@ -21,7 +21,7 @@ try:
 except Exception:
     pass
 
-EXE_VERSION = "2026.12.02.3"
+EXE_VERSION = "2026.12.02.4"
 PORT = int(os.environ.get("PORT", 8088))
 
 
