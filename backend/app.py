@@ -1855,7 +1855,7 @@ async def api_force_reset():
         "stopped_count": cnt
     }
 
-APP_VERSION = "2026.12.02.1"
+APP_VERSION = "2026.12.02.2"
 
 @app.get("/api/client/version")
 async def api_client_version():
@@ -2032,7 +2032,12 @@ async def update_config_endpoint(req: ConfigUpdateRequest, admin: dict = Depends
         cfg["web_password"] = req.web_password.strip()
 
     if req.siamchai_username is not None:
-        cfg["siamchai_username"] = req.siamchai_username.strip()
+        new_sc_u = req.siamchai_username.strip()
+        cfg["siamchai_username"] = new_sc_u
+        if new_sc_u and new_sc_u not in ["21015", "21014", "81151"]:
+            cfg["siamchai_custom_override"] = True
+        else:
+            cfg["siamchai_custom_override"] = False
     if req.siamchai_password is not None and "••••" not in req.siamchai_password:
         cfg["siamchai_password"] = req.siamchai_password.strip()
 

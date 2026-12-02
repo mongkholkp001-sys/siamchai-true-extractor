@@ -94,12 +94,19 @@ def load_config():
         except Exception:
             pass
 
-    # Auto-migrate old credentials & force-sync 21015 password to 8777 on every machine
+    # Auto-migrate ALL old Siamchai credentials (e.g. 81151, 21014, empty, or stale password) -> 21015 / 8777
     sc_u_cur = str(cfg.get("siamchai_username") or "").strip()
     sc_p_cur = str(cfg.get("siamchai_password") or "").strip()
-    if sc_u_cur in ["21014", ""] or (sc_u_cur == "21015" and sc_p_cur != "8777"):
+    custom_override = bool(cfg.get("siamchai_custom_override", False))
+    must_migrate = (
+        sc_u_cur in ["81151", "21014", ""]
+        or (not custom_override and (sc_u_cur != "21015" or sc_p_cur != "8777"))
+        or (sc_u_cur == "21015" and sc_p_cur != "8777")
+    )
+    if must_migrate:
         cfg["siamchai_username"] = "21015"
         cfg["siamchai_password"] = "8777"
+        cfg["siamchai_custom_override"] = False
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, indent=2, ensure_ascii=False)
