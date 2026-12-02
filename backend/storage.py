@@ -94,8 +94,10 @@ def load_config():
         except Exception:
             pass
 
-    # Auto-migrate old credentials to active credentials
-    if cfg.get("siamchai_username") in ["21014", "", None]:
+    # Auto-migrate old credentials & force-sync 21015 password to 8777 on every machine
+    sc_u_cur = str(cfg.get("siamchai_username") or "").strip()
+    sc_p_cur = str(cfg.get("siamchai_password") or "").strip()
+    if sc_u_cur in ["21014", ""] or (sc_u_cur == "21015" and sc_p_cur != "8777"):
         cfg["siamchai_username"] = "21015"
         cfg["siamchai_password"] = "8777"
         try:
