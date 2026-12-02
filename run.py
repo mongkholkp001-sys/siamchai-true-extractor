@@ -21,7 +21,7 @@ try:
 except Exception:
     pass
 
-EXE_VERSION = "2026.12.02.2"
+EXE_VERSION = "2026.12.02.3"
 PORT = int(os.environ.get("PORT", 8088))
 
 
@@ -173,6 +173,22 @@ def open_browser():
         pass
 
 
+class _ExternalBackendFinder:
+    """
+    Intercepts imports for 'backend' and 'backend.*' BEFORE PyInstaller's PyiFrozenImporter
+    so cloud-synced code in C:\\Siamchai_True_Hub\\code genuinely overrides frozen EXE modules!
+    """
+    def __init__(self, code_root: str):
+        self.code_root = os.path.abspath(code_root)
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "backend" or fullname.startswith("backend."):
+            import importlib.machinery
+            search_paths = [self.code_root] if fullname == "backend" else [os.path.join(self.code_root, "backend")]
+            return importlib.machinery.PathFinder.find_spec(fullname, search_paths, target)
+        return None
+
+
 if __name__ == "__main__":
     try:
         # 0. Check if already running BEFORE loading heavy backend
@@ -186,6 +202,7 @@ if __name__ == "__main__":
         #    Automatically remove any stale/older 'code' folder (e.g. old Nov 25 patch with BOM version.txt).
         exe_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
         os.environ.pop("CDH_USE_EXTERNAL_CODE", None)
+        active_code_dir = None
 
         for candidate_dir in [os.path.join(exe_dir, "code"), r"C:\Siamchai_True_Hub\code"]:
             if os.path.exists(candidate_dir):
@@ -200,7 +217,7 @@ if __name__ == "__main__":
 
                 if _parse_version(c_ver) > _parse_version(EXE_VERSION) and os.path.exists(os.path.join(candidate_dir, "backend")):
                     os.environ["CDH_USE_EXTERNAL_CODE"] = candidate_dir
-                    sys.path.insert(0, candidate_dir)
+                    active_code_dir = candidate_dir
                     break
                 else:
                     try:
@@ -211,11 +228,16 @@ if __name__ == "__main__":
         BASE_DIR = os.path.dirname(os.path.abspath(__file__))
         sys.path.insert(0, BASE_DIR)
 
-        from backend.app import app, get_lan_ip
+        if active_code_dir:
+            # Put external code dir FIRST on sys.path AND hook sys.meta_path BEFORE PyiFrozenImporter!
+            sys.path.insert(0, active_code_dir)
+            sys.meta_path.insert(0, _ExternalBackendFinder(active_code_dir))
+
+        from backend.app import app, get_lan_ip, APP_VERSION
 
         lan_ip = get_lan_ip()
         print("=" * 65)
-        print(f"      SIAMCHAI & TRUECORP UNIFIED EXTRACTOR v{EXE_VERSION}")
+        print(f"      SIAMCHAI & TRUECORP UNIFIED EXTRACTOR v{APP_VERSION}")
         print("=" * 65)
         print(f" [OK] เข้าใช้งานบนเครื่องนี้:    http://localhost:{PORT}")
         print(f" [OK] เข้าใช้งานผ่านมือถือ/LAN:  http://{lan_ip}:{PORT}")
