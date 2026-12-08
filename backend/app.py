@@ -858,6 +858,10 @@ async def api_admin_delete_customer(username: str, request: Request):
         except Exception:
             pass
     r1 = delete_online_customer(clean_u)
+    try:
+        remove_pending_request(clean_u)
+    except Exception:
+        pass
     local_ok = False
     try:
         delete_user(clean_u, current_admin=admin["username"])
@@ -1855,7 +1859,7 @@ async def api_force_reset():
         "stopped_count": cnt
     }
 
-APP_VERSION = "2026.12.08.1"
+APP_VERSION = "2026.12.08.2"
 
 @app.get("/api/client/version")
 async def api_client_version():

@@ -340,13 +340,16 @@ def delete_user(username: str, current_admin: str):
     if clean_u == current_admin.strip().lower():
         raise ValueError("ไม่สามารถลบบัญชีตัวเองที่กำลังใช้งานอยู่ได้")
     users = load_users()
-    admin_count = sum(1 for u in users if u.get("role") == "admin" and u.get("username", "").strip().lower() != clean_u)
-    if admin_count < 1:
-        raise ValueError("ไม่สามารถลบได้ เนื่องจากต้องมี Admin อย่างน้อย 1 บัญชีในระบบ")
+    target_u = next((u for u in users if u.get("username", "").strip().lower() == clean_u), None)
+    if not target_u:
+        raise ValueError(f"ไม่พบผู้ใช้ '{username}'")
+    # Only enforce >=1 admin check when deleting an admin account (NEVER block deleting a member!)
+    if target_u.get("role") == "admin":
+        admin_count = sum(1 for u in users if u.get("role") == "admin" and u.get("username", "").strip().lower() != clean_u)
+        if admin_count < 1:
+            raise ValueError("ไม่สามารถลบได้ เนื่องจากต้องมี Admin อย่างน้อย 1 บัญชีในระบบ")
 
     new_users = [u for u in users if u.get("username", "").strip().lower() != clean_u]
-    if len(new_users) == len(users):
-        raise ValueError(f"ไม่พบผู้ใช้ '{username}'")
     save_users(new_users)
     return True
 
