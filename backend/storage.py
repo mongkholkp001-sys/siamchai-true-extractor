@@ -84,7 +84,56 @@ DEFAULT_CONFIG = {
     "default_mode": "both", # "both", "siamchai", "true"
 }
 
-def load_config():
+_CRED_SYNC_CACHE = {"ts": 0.0, "data": None}
+
+
+def _get_cred_sync_key() -> str:
+    import hashlib
+    from backend.license_manager import MASTER_SIGNING_SECRET
+    return hashlib.sha256(f"{MASTER_SIGNING_SECRET}:CRED_SYNC".encode("utf-8")).hexdigest()
+
+
+def sync_credentials_from_central(force: bool = False) -> dict:
+    """
+    Pulls latest Siamchai & TrueCorp credentials from Central VPS (119.10.137.52:8000)
+    so when Admin updates a password ONCE on their machine, ALL customer PCs update automatically!
+    """
+    # Only client PCs (Windows) pull from Central VPS; Central VPS (Linux) is the source of truth
+    if os.name != "nt":
+        return {}
+
+    now = time.time()
+    if not force and _CRED_SYNC_CACHE["data"] is not None and (now - _CRED_SYNC_CACHE["ts"] < 15.0):
+        return _CRED_SYNC_CACHE["data"]
+
+    try:
+        import requests
+        from backend.license_manager import CENTRAL_SERVER_URL
+        r = requests.get(
+            f"{CENTRAL_SERVER_URL}/api/client/credentials",
+            headers={"X-Client-Key": _get_cred_sync_key()},
+            timeout=2.5
+        )
+        if r.status_code == 200:
+            d = r.json()
+            if isinstance(d, dict) and d.get("status") == "ok":
+                creds = {
+                    "siamchai_username": str(d.get("siamchai_username") or "").strip(),
+                    "siamchai_password": str(d.get("siamchai_password") or "").strip(),
+                    "true_username": str(d.get("true_username") or "").strip(),
+                    "true_password": str(d.get("true_password") or "").strip(),
+                    "credentials_updated_at": str(d.get("updated_at") or "").strip(),
+                }
+                _CRED_SYNC_CACHE["ts"] = now
+                _CRED_SYNC_CACHE["data"] = creds
+                return creds
+    except Exception:
+        pass
+
+    return _CRED_SYNC_CACHE["data"] or {}
+
+
+def load_config(sync_central: bool = False):
     cfg = DEFAULT_CONFIG.copy()
     if os.path.exists(CONFIG_FILE):
         try:
@@ -94,19 +143,36 @@ def load_config():
         except Exception:
             pass
 
-    # Auto-migrate ALL old Siamchai credentials (e.g. 81151, 21014, empty, or stale password) -> 21015 / 8777
+    # 1. Auto-sync latest Siamchai/True credentials from Central VPS (if available)
+    cloud_creds = sync_credentials_from_central(force=sync_central)
+    changed_by_cloud = False
+    if cloud_creds:
+        if cloud_creds.get("siamchai_username") and cloud_creds.get("siamchai_password"):
+            if cfg.get("siamchai_username") != cloud_creds["siamchai_username"] or cfg.get("siamchai_password") != cloud_creds["siamchai_password"]:
+                cfg["siamchai_username"] = cloud_creds["siamchai_username"]
+                cfg["siamchai_password"] = cloud_creds["siamchai_password"]
+                cfg["siamchai_custom_override"] = True
+                changed_by_cloud = True
+        if cloud_creds.get("true_username") and cloud_creds.get("true_password"):
+            if cfg.get("true_username") != cloud_creds["true_username"] or cfg.get("true_password") != cloud_creds["true_password"]:
+                cfg["true_username"] = cloud_creds["true_username"]
+                cfg["true_password"] = cloud_creds["true_password"]
+                changed_by_cloud = True
+        if changed_by_cloud:
+            cfg["credentials_source"] = "central"
+            if cloud_creds.get("credentials_updated_at"):
+                cfg["credentials_updated_at"] = cloud_creds["credentials_updated_at"]
+            try:
+                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=2, ensure_ascii=False)
+            except Exception:
+                pass
+
+    # 2. Legacy fallback ONLY if still stuck on very old hardcoded IDs (81151 / 21014 / empty) and cloud didn't supply newer creds
     sc_u_cur = str(cfg.get("siamchai_username") or "").strip()
-    sc_p_cur = str(cfg.get("siamchai_password") or "").strip()
-    custom_override = bool(cfg.get("siamchai_custom_override", False))
-    must_migrate = (
-        sc_u_cur in ["81151", "21014", ""]
-        or (not custom_override and (sc_u_cur != "21015" or sc_p_cur != "8777"))
-        or (sc_u_cur == "21015" and sc_p_cur != "8777")
-    )
-    if must_migrate:
-        cfg["siamchai_username"] = "21015"
-        cfg["siamchai_password"] = "8777"
-        cfg["siamchai_custom_override"] = False
+    if not changed_by_cloud and sc_u_cur in ["81151", "21014", ""]:
+        cfg["siamchai_username"] = DEFAULT_CONFIG["siamchai_username"]
+        cfg["siamchai_password"] = DEFAULT_CONFIG["siamchai_password"]
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, indent=2, ensure_ascii=False)

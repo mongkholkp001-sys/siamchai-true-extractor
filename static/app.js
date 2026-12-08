@@ -862,11 +862,12 @@ if (btnSaveSettings) {
         },
         body: JSON.stringify(body)
       });
+      const resData = await res.json().catch(() => ({}));
       if (res.ok) {
-        alert('บันทึกการตั้งค่าเรียบร้อยแล้ว');
+        alert(resData.message || 'บันทึกการตั้งค่าเรียบร้อยแล้ว');
         closeModal();
       } else {
-        alert('ไม่สามารถบันทึกการตั้งค่าได้');
+        alert('ไม่สามารถบันทึกการตั้งค่าได้: ' + (resData.detail || ''));
       }
     } catch (err) {
       alert('เกิดข้อผิดพลาด: ' + err.message);

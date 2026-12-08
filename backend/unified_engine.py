@@ -915,7 +915,7 @@ class JobQueueManager:
         return stopped_count
 
     def _execute_job(self, job: UnifiedJobState):
-        cfg = load_config()
+        cfg = load_config(sync_central=True)
         cids = job.cids
         mode = job.mode
         headless = job.headless

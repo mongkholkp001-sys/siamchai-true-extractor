@@ -1855,7 +1855,7 @@ async def api_force_reset():
         "stopped_count": cnt
     }
 
-APP_VERSION = "2026.12.02.4"
+APP_VERSION = "2026.12.08.1"
 
 @app.get("/api/client/version")
 async def api_client_version():
@@ -2009,10 +2009,123 @@ async def download_true_excel(job_id: Optional[str] = None, token: Optional[str]
 async def download_combined_excel(job_id: Optional[str] = None, token: Optional[str] = None, request: Request = None):
     return await download_excel(type="combined", job_id=job_id, token=token, request=request)
 
-# ------------------ Config Endpoints ------------------
+# ------------------ Config & Central Credential Sync Endpoints ------------------
+def _get_cred_sync_key() -> str:
+    import hashlib
+    return hashlib.sha256(f"{MASTER_SIGNING_SECRET}:CRED_SYNC".encode("utf-8")).hexdigest()
+
+
+def _central_creds_path() -> str:
+    return os.path.join(DATA_DIR, "central_credentials.json")
+
+
+def _load_central_credentials() -> dict:
+    p = _central_creds_path()
+    if os.path.exists(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+        except Exception:
+            pass
+    cfg = load_config(sync_central=False)
+    return {
+        "siamchai_username": cfg.get("siamchai_username", ""),
+        "siamchai_password": cfg.get("siamchai_password", ""),
+        "true_username": cfg.get("true_username", ""),
+        "true_password": cfg.get("true_password", ""),
+        "updated_at": cfg.get("credentials_updated_at", ""),
+    }
+
+
+def _save_central_credentials(creds: dict):
+    from datetime import datetime
+    p = _central_creds_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    payload = {
+        "siamchai_username": str(creds.get("siamchai_username") or "").strip(),
+        "siamchai_password": str(creds.get("siamchai_password") or "").strip(),
+        "true_username": str(creds.get("true_username") or "").strip(),
+        "true_password": str(creds.get("true_password") or "").strip(),
+        "updated_at": creds.get("updated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, p)
+    return payload
+
+
+class CentralCredentialsRequest(BaseModel):
+    siamchai_username: Optional[str] = None
+    siamchai_password: Optional[str] = None
+    true_username: Optional[str] = None
+    true_password: Optional[str] = None
+
+
+@app.get("/api/client/credentials")
+async def api_client_get_credentials(request: Request):
+    """
+    Authenticated endpoint for customer PCs to automatically pull the latest Siamchai & TrueCorp
+    credentials from Central VPS whenever Admin updates them once on their own PC.
+    """
+    client_key = (request.headers.get("X-Client-Key") or "").strip()
+    admin_sec = (request.headers.get("X-Admin-Secret") or "").strip()
+    if client_key != _get_cred_sync_key() and admin_sec != MASTER_SIGNING_SECRET:
+        raise HTTPException(status_code=403, detail="Unauthorized credential sync request")
+    creds = _load_central_credentials()
+    return {
+        "status": "ok",
+        "siamchai_username": creds.get("siamchai_username", ""),
+        "siamchai_password": creds.get("siamchai_password", ""),
+        "true_username": creds.get("true_username", ""),
+        "true_password": creds.get("true_password", ""),
+        "updated_at": creds.get("updated_at", ""),
+    }
+
+
+@app.post("/api/admin/sync-credentials")
+async def api_admin_sync_credentials(req: CentralCredentialsRequest, request: Request):
+    """
+    Receives updated Siamchai/True credentials from Admin's PC and stores them on Central VPS
+    so ALL customer PCs automatically pick them up on their next search!
+    """
+    _require_admin_or_central_secret(request)
+    cur = _load_central_credentials()
+    if req.siamchai_username is not None and req.siamchai_username.strip():
+        cur["siamchai_username"] = req.siamchai_username.strip()
+    if req.siamchai_password is not None and req.siamchai_password.strip() and "••••" not in req.siamchai_password:
+        cur["siamchai_password"] = req.siamchai_password.strip()
+    if req.true_username is not None and req.true_username.strip():
+        cur["true_username"] = req.true_username.strip()
+    if req.true_password is not None and req.true_password.strip() and "••••" not in req.true_password:
+        cur["true_password"] = req.true_password.strip()
+
+    from datetime import datetime
+    cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    saved = _save_central_credentials(cur)
+
+    # Also update local config.json on this server
+    cfg = load_config(sync_central=False)
+    if saved["siamchai_username"]:
+        cfg["siamchai_username"] = saved["siamchai_username"]
+        cfg["siamchai_custom_override"] = True
+    if saved["siamchai_password"]:
+        cfg["siamchai_password"] = saved["siamchai_password"]
+    if saved["true_username"]:
+        cfg["true_username"] = saved["true_username"]
+    if saved["true_password"]:
+        cfg["true_password"] = saved["true_password"]
+    cfg["credentials_updated_at"] = saved["updated_at"]
+    save_config(cfg)
+
+    return {"status": "ok", "updated_at": saved["updated_at"], "siamchai_username": saved["siamchai_username"], "true_username": saved["true_username"]}
+
+
 @app.get("/api/config")
 async def get_config_endpoint(admin: dict = Depends(require_admin)):
-    cfg = load_config()
+    cfg = load_config(sync_central=True)
     # Mask passwords
     masked = cfg.copy()
     if masked.get("web_password"):
@@ -2024,33 +2137,65 @@ async def get_config_endpoint(admin: dict = Depends(require_admin)):
     return masked
 
 @app.post("/api/config")
-async def update_config_endpoint(req: ConfigUpdateRequest, admin: dict = Depends(require_admin)):
-    cfg = load_config()
+async def update_config_endpoint(req: ConfigUpdateRequest, request: Request, admin: dict = Depends(require_admin)):
+    from backend.storage import _CRED_SYNC_CACHE
+    cfg = load_config(sync_central=False)
     if req.web_username is not None and req.web_username.strip():
         cfg["web_username"] = req.web_username.strip()
     if req.web_password is not None and req.web_password.strip() and "••••" not in req.web_password:
         cfg["web_password"] = req.web_password.strip()
 
-    if req.siamchai_username is not None:
-        new_sc_u = req.siamchai_username.strip()
-        cfg["siamchai_username"] = new_sc_u
-        if new_sc_u and new_sc_u not in ["21015", "21014", "81151"]:
-            cfg["siamchai_custom_override"] = True
-        else:
-            cfg["siamchai_custom_override"] = False
-    if req.siamchai_password is not None and "••••" not in req.siamchai_password:
+    if req.siamchai_username is not None and req.siamchai_username.strip():
+        cfg["siamchai_username"] = req.siamchai_username.strip()
+        cfg["siamchai_custom_override"] = True
+    if req.siamchai_password is not None and req.siamchai_password.strip() and "••••" not in req.siamchai_password:
         cfg["siamchai_password"] = req.siamchai_password.strip()
+        cfg["siamchai_custom_override"] = True
 
-    if req.true_username is not None:
+    if req.true_username is not None and req.true_username.strip():
         cfg["true_username"] = req.true_username.strip()
-    if req.true_password is not None and "••••" not in req.true_password:
+    if req.true_password is not None and req.true_password.strip() and "••••" not in req.true_password:
         cfg["true_password"] = req.true_password.strip()
 
     if req.headless is not None:
         cfg["headless"] = req.headless
 
     save_config(cfg)
-    return {"status": "ok"}
+    _CRED_SYNC_CACHE["ts"] = 0.0
+    _CRED_SYNC_CACHE["data"] = None
+
+    # Automatically push Siamchai & True credentials to Central VPS so ALL customer PCs update instantly!
+    synced_central = False
+    if _is_central_server(request):
+        _save_central_credentials(cfg)
+        synced_central = True
+    else:
+        try:
+            r = requests.post(
+                f"{CENTRAL_SERVER_URL}/api/admin/sync-credentials",
+                json={
+                    "siamchai_username": cfg.get("siamchai_username", ""),
+                    "siamchai_password": cfg.get("siamchai_password", ""),
+                    "true_username": cfg.get("true_username", ""),
+                    "true_password": cfg.get("true_password", ""),
+                },
+                headers={"X-Admin-Secret": MASTER_SIGNING_SECRET},
+                timeout=5
+            )
+            if r.status_code == 200:
+                synced_central = True
+        except Exception:
+            pass
+
+    return {
+        "status": "ok",
+        "synced_central": synced_central,
+        "message": (
+            "✅ บันทึกและซิงก์รหัสสยามชัย/ทรูขึ้นเซิร์ฟเวอร์กลางสำเร็จ! เครื่องลูกค้าทุกเครื่องจะอัปเดตตามอัตโนมัติทันที"
+            if synced_central
+            else "✅ บันทึกบนเครื่องนี้สำเร็จ (ยังไม่ได้ซิงก์ขึ้นเซิร์ฟเวอร์กลาง — กรุณาอัปเดต VPS ก่อน)"
+        )
+    }
 
 # ------------------ WebSocket ------------------
 @app.websocket("/ws/status")
