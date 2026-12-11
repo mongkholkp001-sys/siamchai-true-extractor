@@ -4,6 +4,7 @@ import time
 import tempfile
 import shutil
 import threading
+import requests
 from typing import Dict, List, Optional, Callable
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -15,6 +16,7 @@ from backend.browser_factory import create_robust_driver
 
 LOGIN_URL = "https://secure2021-web.siamchai.net/"
 INSPECTION_URL = "https://secure2021-web.siamchai.net/#/installment/inspection"
+SIAMCHAI_API_BASE = "https://secure2021-be.siamchai.net/securestock/api/installmentprint"
 
 OUTPUT_COLUMNS = [
     "เลขบัตรที่ใช้ค้นหา", "ชื่อ-นามสกุล", "สถานะ",
@@ -48,6 +50,9 @@ class SiamchaiCrawler:
         self.last_screenshot_bytes: Optional[bytes] = None
         self.lock = threading.Lock()
         self.last_draft_info = ("", "")
+        self.staff_id: int = 9367
+        self.shop_id: int = 1005
+        self._api_cookies: Dict[str, str] = {}
 
     def log(self, msg: str):
         if self.log_callback:
@@ -155,19 +160,27 @@ class SiamchaiCrawler:
         return False
 
     def _reset_xhr_tracker(self):
-        """Installs/resets a lightweight XHR & fetch tracker so wait_search_result knows exact API completion."""
+        """Installs/resets XHR & fetch tracker with HTTP status tracking (detects 502 Bad Gateway / CORS drops!)."""
         try:
             self.driver.execute_script("""
-                if (!window.__cdhXhrHooked) {
-                    window.__cdhXhrHooked = true;
+                if (!window.__cdhXhrHookedV2) {
+                    window.__cdhXhrHookedV2 = true;
                     window.__cdhPending = 0;
                     window.__cdhCompleted = 0;
+                    window.__cdhOk = 0;
+                    window.__cdhFail = 0;
                     const origSend = XMLHttpRequest.prototype.send;
                     XMLHttpRequest.prototype.send = function() {
                         window.__cdhPending++;
                         this.addEventListener('loadend', () => {
                             window.__cdhPending = Math.max(0, window.__cdhPending - 1);
                             window.__cdhCompleted++;
+                            const st = Number(this.status || 0);
+                            if (st >= 200 && st < 400) {
+                                window.__cdhOk++;
+                            } else if (st === 0 || st >= 500) {
+                                window.__cdhFail++;
+                            }
                         });
                         return origSend.apply(this, arguments);
                     };
@@ -175,7 +188,17 @@ class SiamchaiCrawler:
                         const origFetch = window.fetch;
                         window.fetch = function() {
                             window.__cdhPending++;
-                            return origFetch.apply(this, arguments).finally(() => {
+                            return origFetch.apply(this, arguments).then((resp) => {
+                                if (resp && resp.status >= 200 && resp.status < 400) {
+                                    window.__cdhOk++;
+                                } else {
+                                    window.__cdhFail++;
+                                }
+                                return resp;
+                            }).catch((err) => {
+                                window.__cdhFail++;
+                                throw err;
+                            }).finally(() => {
                                 window.__cdhPending = Math.max(0, window.__cdhPending - 1);
                                 window.__cdhCompleted++;
                             });
@@ -184,18 +207,23 @@ class SiamchaiCrawler:
                 }
                 window.__cdhPending = 0;
                 window.__cdhCompleted = 0;
+                window.__cdhOk = 0;
+                window.__cdhFail = 0;
             """)
         except Exception:
             pass
 
     def _get_xhr_state(self):
+        """Returns (pending, completed, ok_count, fail_count)."""
         try:
-            res = self.driver.execute_script("return [window.__cdhPending || 0, window.__cdhCompleted || 0];")
-            if isinstance(res, list) and len(res) == 2:
-                return int(res[0]), int(res[1])
+            res = self.driver.execute_script(
+                "return [window.__cdhPending || 0, window.__cdhCompleted || 0, window.__cdhOk || 0, window.__cdhFail || 0];"
+            )
+            if isinstance(res, list) and len(res) == 4:
+                return int(res[0]), int(res[1]), int(res[2]), int(res[3])
         except Exception:
             pass
-        return 0, 0
+        return 0, 0, 0, 0
 
     def is_session_expired_or_logged_out(self) -> bool:
         """Returns True if Siamchai shows session timeout popup, undefined header, or signin page."""
@@ -630,12 +658,17 @@ class SiamchaiCrawler:
 
             # Real-time XHR/fetch + Semantic UI loading dimmer detection:
             # While Siamchai's backend API is still processing, NEVER cut off early!
-            pending, completed = self._get_xhr_state()
+            pending, completed, ok_cnt, fail_cnt = self._get_xhr_state()
             if pending > 0 or self.is_loading_overlay_active():
                 loader_seen = True
                 empty_since = None
                 time.sleep(0.2)
                 continue
+
+            # Detect Siamchai 502 Bad Gateway / CORS-dropped backend failure IMMEDIATELY
+            # so search_one() automatically retries until hitting a healthy 200 OK node!
+            if fail_cnt > 0 and ok_cnt == 0 and (time.time() - start_time >= 0.4):
+                return "API_ERROR_502"
 
             # 1. Check table rows FIRST (Real customer rows in database)
             real_rows = []
@@ -861,49 +894,273 @@ class SiamchaiCrawler:
         row["สถานะ"] = "ไม่พบข้อมูล"
         return row
 
+    def _fmt_addr_obj(self, a: Optional[dict]) -> str:
+        if not isinstance(a, dict):
+            return ""
+        parts = [
+            str(a.get("addr1") or "").strip(),
+            str(a.get("addr2") or "").strip(),
+            str(a.get("tambon") or "").strip(),
+            str(a.get("amphur") or "").strip(),
+            str(a.get("province") or "").strip(),
+            str(a.get("zipcode") or "").strip(),
+        ]
+        joined = self.clean_join(parts)
+        if joined:
+            return joined
+        return str(a.get("full_address") or "").strip()
+
+    def _api_post_retry(self, endpoint: str, payload: dict, max_retries: int = 16):
+        """
+        Resilient direct HTTPS POST to Siamchai backend with Connection: close.
+        Bypasses Chrome CORS preflight 502-pinning so even when Siamchai's openresty cluster
+        throws 50-75% 502 Bad Gateway, retries cleanly land on a healthy 200 OK node in ~1-2s!
+        """
+        url = f"{SIAMCHAI_API_BASE}/{endpoint.lstrip('/')}"
+        headers = {
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Content-Type": "application/json; charset=utf-8",
+            "Origin": "https://secure2021-web.siamchai.net",
+            "Referer": "https://secure2021-web.siamchai.net/securestock/",
+            "Connection": "close",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        }
+        last_status = 0
+        for attempt in range(max_retries):
+            if self.stop_requested:
+                return None, "STOP"
+            try:
+                r = requests.post(url, json=payload, headers=headers, timeout=12)
+                last_status = r.status_code
+                if r.status_code == 200:
+                    try:
+                        return r.json(), "OK"
+                    except Exception:
+                        pass
+                if r.status_code in (500, 502, 503, 504):
+                    time.sleep(0.25 if attempt < 6 else 0.5)
+                    continue
+                # Non-retryable HTTP error (e.g. 401/403/404)
+                return None, f"HTTP_{r.status_code}"
+            except Exception:
+                time.sleep(0.35)
+        return None, f"HTTP_{last_status or 502}"
+
+    def _search_one_direct_api(self, cid_str: str) -> Optional[Dict[str, str]]:
+        """
+        Fast, 502-resilient direct API search returning ALL 17 OUTPUT_COLUMNS identical to the web UI.
+        Returns dict on definitive result (FOUND / DRAFT / NOT_FOUND / 502_DOWN), or None to fall back to browser UI.
+        """
+        clean_cid = re.sub(r"\D", "", cid_str)
+        if not clean_cid:
+            return self.make_not_found(cid_str)
+
+        insp, st = self._api_post_retry(
+            "inspection/inspect",
+            {
+                "id": clean_cid,
+                "ref": "cus_nation_id",
+                "inspect_acl": True,
+                "inspect_acl_c": True,
+                "staffid": self.staff_id,
+                "shopid": self.shop_id,
+            },
+            max_retries=16,
+        )
+        if st == "STOP":
+            return self.make_not_found(cid_str)
+        if st != "OK" or not isinstance(insp, dict):
+            if st in ("HTTP_502", "HTTP_503", "HTTP_504", "HTTP_500"):
+                self.log(f"⚠️ เว็บสยามชัยล่ม ({st}) ต่อเนื่อง 16 ครั้งสำหรับเลข {cid_str}")
+                row = self.make_not_found(cid_str)
+                row["ชื่อ-นามสกุล"] = f"เว็บสยามชัยล่ม ({st})"
+                row["สถานะ"] = f"เว็บสยามชัยล่ม ({st})"
+                return row
+            return None
+
+        if not insp.get("status"):
+            return self.make_not_found(cid_str)
+
+        data = insp.get("data") or {}
+        contracts = data.get("contracts") or []
+        person = data.get("person") if isinstance(data.get("person"), dict) else {}
+        addresses = data.get("addresses") if isinstance(data.get("addresses"), list) else []
+
+        # Case 1: Has installment contract(s) -> fetch full 17-column details via contract/getById
+        if contracts and isinstance(contracts[0], dict) and contracts[0].get("id"):
+            contract_id = contracts[0]["id"]
+            role_type = str(contracts[0].get("role_type") or "").strip().lower()
+            det, dst = self._api_post_retry("contract/getById", {"id": contract_id}, max_retries=16)
+            if dst == "OK" and isinstance(det, dict) and isinstance(det.get("contract"), dict):
+                c = det["contract"]
+                addr_map = c.get("address") if isinstance(c.get("address"), dict) else {}
+                cust = c.get("customer") if isinstance(c.get("customer"), dict) else {}
+                co = c.get("co") if isinstance(c.get("co"), dict) else {}
+
+                buyer_id = str(cust.get("nationid") or "").strip()
+                buyer_name = self.clean_join([
+                    str(c.get("cus_prename") or cust.get("prename") or ""),
+                    str(c.get("cus_firstname") or cust.get("firstname") or ""),
+                    str(c.get("cus_lastname") or cust.get("lastname") or ""),
+                ]) or str(cust.get("fullname") or "").strip()
+                buyer_mob = str(c.get("cus_mobile") or cust.get("mobile") or "").strip()
+
+                card_addr = self._fmt_addr_obj(addr_map.get("CARD"))
+                cur_addr = self._fmt_addr_obj(addr_map.get("HOME"))
+                work_obj = addr_map.get("WORK") if isinstance(addr_map.get("WORK"), dict) else {}
+                work_comp = str(c.get("work_company") or "").strip()
+                work_addr = self.clean_join([work_comp, self._fmt_addr_obj(work_obj)])
+                work_tel = str(work_obj.get("tel") or "").strip()
+
+                work_type = str(c.get("work_type") or "").strip()
+                work_pos = str(c.get("work_position") or "").strip()
+                work_sal = str(c.get("work_salary") or "").strip()
+                if work_sal in ("0", "0.00", "None"):
+                    work_sal = ""
+                pos_parts = [p for p in [work_type, work_pos] if p]
+                if work_sal:
+                    pos_parts.append(f"เงินเดือน {work_sal}")
+                buyer_pos = " ".join(pos_parts)
+
+                co_id = str(co.get("nationid") or "").strip()
+                co_name = self.clean_join([
+                    str(c.get("co_prename") or co.get("prename") or ""),
+                    str(c.get("co_firstname") or co.get("firstname") or ""),
+                    str(c.get("co_lastname") or co.get("lastname") or ""),
+                ]) or str(co.get("fullname") or "").strip()
+                co_mob = str(c.get("co_mobile") or co.get("mobile") or "").strip()
+                co_rel = str(c.get("co_relation") or "").strip()
+
+                co_addr = self._fmt_addr_obj(addr_map.get("COHOME") or addr_map.get("COCARD"))
+                co_comp = str(c.get("co_work_company") or "").strip()
+                co_work = self.clean_join([co_comp, self._fmt_addr_obj(addr_map.get("COWORK"))])
+
+                status = "ผู้เช่าซื้อ"
+                if role_type == "co" or (clean_cid and co_id and clean_cid in re.sub(r"\D", "", co_id)):
+                    status = "ผู้ค้ำประกัน"
+
+                return {
+                    "เลขบัตรที่ใช้ค้นหา": cid_str,
+                    "ชื่อ-นามสกุล": co_name if status == "ผู้ค้ำประกัน" else buyer_name,
+                    "สถานะ": status,
+                    "เลขบัตรประชาชนผู้เช่าซื้อ": buyer_id,
+                    "ชื่อ-นามสกุลผู้เช่าซื้อ": buyer_name,
+                    "เบอร์โทรผู้เช่าซื้อ": buyer_mob,
+                    "ที่อยู่ตามบัตรประชาชนผู้เช่าซื้อ": card_addr,
+                    "ที่อยู่ปัจจุบันผู้เช่าซื้อ": cur_addr,
+                    "ที่อยู่ที่ทำงานผู้เช่าซื้อ": work_addr,
+                    "เบอร์โทรที่ทำงาน": work_tel,
+                    "ตำแหน่ง": buyer_pos,
+                    "เลขบัตรประชาชนผู้ค้ำ": co_id,
+                    "ชื่อ-นามสกุลผู้ค้ำ": co_name,
+                    "เบอร์โทรผู้ค้ำ": co_mob,
+                    "ความสัมพันธ์": co_rel,
+                    "ที่อยู่ผู้ค้ำ": co_addr,
+                    "ที่ทำงานผู้ค้ำ": co_work,
+                }
+
+        # Case 2: Person exists in Siamchai DB without finalized contract (Draft / Person record)
+        if person:
+            p_name = self.clean_join([
+                str(person.get("prename") or ""),
+                str(person.get("firstname") or ""),
+                str(person.get("lastname") or ""),
+            ]) or str(person.get("fullname") or "").strip()
+            p_id = str(person.get("nationid") or clean_cid).strip()
+            p_mob = str(person.get("mobile") or "").strip()
+            addr_by_type = {str(a.get("type") or "").upper(): a for a in addresses if isinstance(a, dict)}
+            if p_name:
+                row = self.make_not_found(cid_str)
+                row["ชื่อ-นามสกุล"] = p_name
+                row["สถานะ"] = "ร่างสัญญา"
+                row["เลขบัตรประชาชนผู้เช่าซื้อ"] = p_id
+                row["ชื่อ-นามสกุลผู้เช่าซื้อ"] = p_name
+                row["เบอร์โทรผู้เช่าซื้อ"] = p_mob
+                row["ที่อยู่ตามบัตรประชาชนผู้เช่าซื้อ"] = self._fmt_addr_obj(addr_by_type.get("CARD"))
+                row["ที่อยู่ปัจจุบันผู้เช่าซื้อ"] = self._fmt_addr_obj(addr_by_type.get("HOME"))
+                row["ที่อยู่ที่ทำงานผู้เช่าซื้อ"] = self._fmt_addr_obj(addr_by_type.get("WORK"))
+                return row
+
+        return self.make_not_found(cid_str)
+
     def search_one(self, cid: str) -> Dict[str, str]:
         cid_str = str(cid).strip()
         if not cid_str or self.stop_requested:
             return self.make_not_found(cid)
 
+        # Fast 502-resilient Direct HTTPS API path (avoids Chrome CORS preflight 502 death!)
+        try:
+            direct_row = self._search_one_direct_api(cid_str)
+            if direct_row is not None:
+                return direct_row
+        except Exception:
+            pass
+
+        # Fallback to Selenium browser UI if direct API returns an unexpected non-502 status
         res = "NOT_FOUND"
-        for attempt in range(2):
+        max_search_attempts = 10
+        for attempt in range(max_search_attempts):
+            if self.stop_requested:
+                return self.make_not_found(cid_str)
             self.recover_session_if_needed()
             self.ensure_back_to_search()
             self.clear_search_input()
             self.enter_search_cid(cid_str)
             res = self.wait_search_result(timeout=20)
-            if res != "RETRY":
-                break
+            if res == "API_ERROR_502":
+                if attempt == 0 or (attempt + 1) % 3 == 0:
+                    self.log(f"⚠️ เว็บสยามชัยตอบ 502 Bad Gateway — ยิงค้นหาเลข {cid_str} ซ้ำอัตโนมัติ (รอบ {attempt + 1}/{max_search_attempts})...")
+                time.sleep(0.45)
+                continue
+            if res == "RETRY":
+                time.sleep(0.4)
+                continue
+            break
         self.capture_screen()
 
+        if res == "API_ERROR_502":
+            self.log(f"❌ เว็บสยามชัยตอบ 502 ต่อเนื่อง {max_search_attempts} ครั้งสำหรับเลข {cid_str}")
+            row = self.make_not_found(cid_str)
+            row["ชื่อ-นามสกุล"] = "เว็บสยามชัยล่ม (502)"
+            row["สถานะ"] = "เว็บสยามชัยล่ม (502)"
+            self.ensure_back_to_search()
+            return row
+
         if res == "FOUND":
-            self._reset_xhr_tracker()
-            if self.click_first_arrow():
-                time.sleep(0.8)
+            # Detail API can also hit 502 intermittently; retry clicking arrow up to 5 times until fields populate!
+            for d_try in range(5):
+                self._reset_xhr_tracker()
+                if not self.click_first_arrow():
+                    break
+                time.sleep(0.7)
                 self.close_dialog_if_open()
                 try:
-                    WebDriverWait(self.driver, 15).until(
+                    WebDriverWait(self.driver, 12).until(
                         EC.presence_of_element_located((By.XPATH, '//*[@id="customer.nationid"] | //*[@id="cus_mobile"]'))
                     )
                 except Exception:
-                    time.sleep(1.2)
+                    time.sleep(1.0)
                 # Wait for detail page XHR/dimmer to finish so all fields are fully populated
                 detail_end = time.time() + 12.0
                 while time.time() < detail_end:
-                    p, _ = self._get_xhr_state()
+                    p, _, _, _ = self._get_xhr_state()
                     if p == 0 and not self.is_loading_overlay_active():
                         break
                     time.sleep(0.2)
                 time.sleep(0.35)
                 self.close_dialog_if_open()
                 row = self.extract_details(cid_str)
-                self.capture_screen()
+                _, _, d_ok, d_fail = self._get_xhr_state()
+                has_real_detail = bool(row.get("ชื่อ-นามสกุลผู้เช่าซื้อ") or row.get("เบอร์โทรผู้เช่าซื้อ") or row.get("ชื่อ-นามสกุล"))
+                if has_real_detail or d_fail == 0 or d_try == 4:
+                    self.capture_screen()
+                    self.ensure_back_to_search()
+                    return row
+                self.log(f"⚠️ หน้ารายละเอียดสยามชัยติด 502 — ลองโหลดซ้ำรอบ {d_try + 2}/5...")
                 self.ensure_back_to_search()
-                return row
-            else:
-                self.ensure_back_to_search()
-                return self.make_not_found(cid_str)
+                time.sleep(0.5)
+            self.ensure_back_to_search()
+            return self.make_not_found(cid_str)
         elif res == "DRAFT":
             d_id, d_name = self.last_draft_info
             row = self.make_not_found(cid_str)
